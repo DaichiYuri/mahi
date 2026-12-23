@@ -36,7 +36,7 @@ from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, BitDepth, ColorEncod
                       ImageMetadata, COLORSPACE_GRAY, EC_ALPHA, write_size_header,
                       write_custom_transform_data)
 from .libjxl import libjxl_encode
-from .modular.encode import EncChannel, Unit, learn_trees
+from .modular.encode import EncChannel, Unit, copying_trees, learn_trees
 from .modular.forward import best_rct, forward_palette, forward_rct, rct_transform
 from .modular.predict import WeightedHeader
 from .modular.transforms import SHAPES, Transform
@@ -48,6 +48,7 @@ MAX_PALETTE = 4096
 MAX_PLACES = 60000
 FINALISTS = 3
 GLYPH_CORES = (0.0, 0.35, 0.6)  # contrast that separates touching letters, tried in turn
+REFINE_WITHIN = 1.05  # polish the plans that are this close to the best
 SURE_PALETTE = 64  # with at most this many colours, do not even try without
 DIRECT_GAIN = 0.8  # full effort helps colour channels this much more than palette indices
 HOPELESS = 1.25    # skip shapes if palette coding is this much bigger than direct coding
@@ -139,13 +140,18 @@ def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
     ranked.sort(key=lambda c: c[0])
     if effort == 1:
         return ranked[0][1](1).write(bw)
-    return min((c[1](effort) for c in ranked[:FINALISTS]), key=lambda p: p.bits).write(bw)
+    finalists = ranked[:FINALISTS]
+    # The quick look knows nothing of copies, which mostly help the plain palette.
+    finalists += [c for c in ranked[FINALISTS:] if c[2]]
+    plans = sorted((c[1](effort) for c in finalists), key=lambda p: p.bits)
+    plans = [p.refine() for p in plans if p.bits < REFINE_WITHIN * plans[0].bits]
+    return min(plans, key=lambda p: p.bits).write(bw)
 
 
 def _candidates(planes, before, nc: int, dim: FrameDimensions, palette, shapes, jxl, below=None):
     """Ways to code ``planes``, which the transforms ``before`` produced.
 
-    Each is (expected bits, function from effort to FramePlan). With ``below``,
+    Each is (expected bits, function from effort to FramePlan, always finish it). With ``below``,
     layers are only searched for if something simpler is expected to be smaller.
     """
     h, w = planes[0].shape
@@ -153,16 +159,16 @@ def _candidates(planes, before, nc: int, dim: FrameDimensions, palette, shapes, 
     out = []
     pal = None
 
-    def add(channels, nb_meta, transforms, gain=1.0):
+    def add(channels, nb_meta, transforms, gain=1.0, always=False):
         def plan(e):
             return FramePlan(channels, nb_meta, transforms, dim, e)
-        out.append((plan(1).bits * gain, plan))
+        out.append((plan(1).bits * gain, plan, always))
 
     if palette is not False:
         limit = 1 << 16 if palette else min(MAX_PALETTE, max(16, (w * h) // 8))
         pal = forward_palette(planes, limit)
     if pal is not None:
-        add([pal[1], EncChannel(pal[2])], 1, before + [pal[0]])
+        add([pal[1], EncChannel(pal[2])], 1, before + [pal[0]], always=not before)
     if pal is None or (palette is None and nch > 1 and pal[1].w > SURE_PALETTE):
         direct, transforms = planes, before
         if nc == 3:
@@ -227,7 +233,7 @@ def _shape_candidates(pal, before, planes, dim: FrameDimensions, force: bool):
         ranked.append((plan(layer, 1).bits, layer))
     if force and len(ranked) == 1:
         ranked.append((0, ShapeLayer(0, [], 1, 1)))
-    return [(bits, partial(plan, layer)) for bits, layer in ranked[1:]]
+    return [(bits, partial(plan, layer), False) for bits, layer in ranked[1:]]
 
 
 class FramePlan:
@@ -256,29 +262,65 @@ class FramePlan:
         head = BitWriter()
         _write_group_header(head, transforms)
         self.bits = float("inf")
-        for tree in learn_trees(units + [u for us in groups for u in us], effort):
+        self.header_bits = head.bits_written
+        self.streams_of = [units] + groups
+        everything = units + [u for us in groups for u in us]
+        for tree in learn_trees(everything, effort):
             before = self.bits
-            self._use_tree(tree, units, groups, head.bits_written)
+            self._use_tree(tree)
             if before < float("inf") and self.bits > 1.03 * before:
                 break  # stronger pruning only gets worse from here
+        self.nb_meta = nb_meta
+        self.everything = everything
+        self.coder = None  # of the tree that copies instead of predicting
+        if effort > 1:
+            self._use_tree(self.tree, copies=True)
+            if nb_meta:  # palette indices: also try copying with hardly any prediction
+                self.coder = self._use_tree(copying_trees(everything, self.tree)[0], copies=True)
 
-    def _use_tree(self, tree, units, groups, header_bits: int) -> None:
-        """Code everything with ``tree``; keep the result if it is the smallest."""
-        old = dict(self.__dict__)
+    def refine(self) -> "FramePlan":
+        """Learn contexts for the pixels that are not copied, then choose copies again."""
+        coder = self.coder
+        for _ in range(2):
+            if coder is None or coder.covered is None:
+                break
+            before = self.bits
+            trees = copying_trees(self.everything, self.tree, self._literal(coder))
+            coder = min((self._use_tree(t, copies=True, runs=coder.runs) for t in trees), key=lambda c: c.bits)
+            if self.bits > 0.995 * before:
+                break
+        return self
+
+    def _literal(self, coder: EntropyEncoder) -> list[np.ndarray]:
+        """Per unit, the pixels that no copy of ``coder`` covers."""
+        out = []
+        for us, (start, length) in zip(self.streams_of, coder.covered):
+            sizes = [u.channels[u.ci].a.size for u in us]
+            edge = np.zeros(sum(sizes) + 1, dtype=np.int64)
+            np.add.at(edge, start, 1)
+            np.add.at(edge, start + length, -1)
+            out += np.split(np.cumsum(edge[:-1]) == 0, np.cumsum(sizes)[:-1]) if us else []
+        return out
+
+    def _use_tree(self, tree, copies: bool = False, runs=None) -> EntropyEncoder:
+        """Code everything with ``tree``, optionally with LZ77 copies; keep the result
+        if it is the smallest. Returns the coder."""
         tokens = np.array(tree_tokens(tree.flat), dtype=np.int64)
-        self.tree_syms = tokens[:, 0], tokens[:, 1]
-        self.tree_enc = EntropyEncoder(NUM_TREE_CONTEXTS, [self.tree_syms])
+        tree_syms = tokens[:, 0], tokens[:, 1]
+        tree_enc = EntropyEncoder(NUM_TREE_CONTEXTS, [tree_syms])
 
         def stream(us):
             parts = [tree.symbols(u) for u in us] or [(np.zeros(0, np.int64),) * 2]
             return tuple(np.concatenate(p) for p in zip(*parts))
 
-        self.global_syms = stream(units)
-        self.group_syms = [stream(us) for us in groups]
-        self.data_enc = EntropyEncoder(tree.num_leaves, [self.global_syms] + self.group_syms)
-        self.bits = self.tree_enc.bits + self.data_enc.bits + header_bits
-        if old["bits"] <= self.bits:
-            self.__dict__.update(old)
+        coder = EntropyEncoder(tree.num_leaves, [stream(us) for us in self.streams_of])
+        if copies:
+            widest = [max((u.channels[u.ci].w for u in us), default=0) for us in self.streams_of]
+            coder = coder.with_copies(widest, runs)
+        bits = tree_enc.bits + coder.bits + self.header_bits
+        if bits < self.bits:
+            self.bits, self.tree, self.tree_syms, self.tree_enc, self.data_enc = bits, tree, tree_syms, tree_enc, coder
+        return coder
 
     def write(self, head: BitWriter) -> bytes:
         """``head`` + TOC + sections."""
@@ -290,13 +332,13 @@ class FramePlan:
         self.tree_enc.write_symbols(lf, *self.tree_syms)
         self.data_enc.write_header(lf)
         _write_group_header(lf, self.transforms)
-        self.data_enc.write_symbols(lf, *self.global_syms)
+        self.data_enc.write_stream(lf, 0)
         group_writers = []
-        for ctx, val in self.group_syms:
+        for i in range(1, len(self.data_enc.streams)):
             gw = BitWriter()
-            if len(ctx):
+            if len(self.data_enc.streams[i][0]):
                 _write_group_header(gw, [])
-                self.data_enc.write_symbols(gw, ctx, val)
+                self.data_enc.write_stream(gw, i)
             group_writers.append(gw)
         if dim.num_toc_entries() == 1:
             for gw in group_writers:  # (empty: everything fitted in the global stream)

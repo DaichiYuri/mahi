@@ -370,7 +370,8 @@ def _sample(tokens: list[np.ndarray], budget: int):
     return np.flatnonzero(keep), weight[keep], hard
 
 
-def learn_subtree(units: list[Unit], settings: dict):
+def learn_subtree(units: list[Unit], settings: dict, literal: np.ndarray | None = None):
+    """``literal`` marks the pixels to learn from, if not all."""
     if units[0].is_meta:  # palettes and glyph sheets are small
         settings = dict(settings, predictors=[ZERO, LEFT, TOP, GRADIENT], refs=0,
                         props=[p for p in settings["props"] if p != 15])
@@ -379,8 +380,15 @@ def learn_subtree(units: list[Unit], settings: dict):
         return ("leaf", GRADIENT, 0.0)
     tokens = [np.concatenate([tokenize(u.channels[u.ci].features().residual(p), DEFAULT_CONFIG)[0]
                               for u in units]) for p in predictors]
+    if literal is not None:
+        literal = np.flatnonzero(literal)
+        if not len(literal):
+            return ("leaf", predictors[0], 0.0)
+        tokens = [t[literal] for t in tokens]
     pick, weight, hard = _sample(tokens, settings["samples"])
     tokens = [t[pick] for t in tokens]
+    if literal is not None:
+        pick = literal[pick]
     num_refs = min(settings["refs"], units[0].ci)
     props = settings["props"] + list(range(NUM_NONREF_PROPERTIES, NUM_NONREF_PROPERTIES + 4 * num_refs))
     codes, edges, kept = [], [], []
@@ -408,6 +416,26 @@ def learn_trees(units: list[Unit], effort: int) -> list["LearnedTree"]:
         if not trees or t.num_leaves != trees[-1].num_leaves:
             trees.append(t)
     return trees
+
+
+def copying_trees(units: list[Unit], like: "LearnedTree", literal=None) -> list["LearnedTree"]:
+    """Trees that do not predict, so that repeated pixels stay repeated values.
+
+    Meta channels keep their part of ``like``. ``literal`` marks, per unit, the
+    pixels no copy covers: the contexts are learned from those. Without it there
+    is a single context.
+    """
+    subtrees = {k: t for k, t in like.subtrees.items() if any(u.kind == k and u.is_meta for u in units)}
+    by_kind: dict[tuple, list[int]] = {}
+    for i, u in enumerate(units):
+        if u.kind not in subtrees:
+            by_kind.setdefault(u.kind, []).append(i)
+    if literal is None:
+        return [LearnedTree({**subtrees, **{k: ("leaf", ZERO, 0.0) for k in by_kind}})]
+    settings = dict(EFFORT_SETTINGS[2], predictors=[ZERO])
+    full = {k: learn_subtree([units[i] for i in at], settings, np.concatenate([literal[i] for i in at]))
+            for k, at in by_kind.items()}
+    return [LearnedTree({**subtrees, **{k: prune(t, bits)[0] for k, t in full.items()}}) for bits in PRUNE_BITS[::2]]
 
 
 class LearnedTree:

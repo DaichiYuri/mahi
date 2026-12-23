@@ -18,6 +18,8 @@ import numpy as np
 from .ans_encode import AnsHistogram, write_ans_symbols
 from .bitstream import BitWriter
 from .entropy import HybridUintConfig, ceil_log2, floor_log2, PREFIX_MAX_BITS
+from .fields import BitsOffset, Val, write_u32
+from .lz77 import MIN_LENGTH, choose, distance_values, find_runs
 
 _CODE_LENGTH_CODE_ORDER = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 # How to write each code-length-code length 0..5 with the static code:
@@ -324,6 +326,36 @@ def cluster_contexts(hists: np.ndarray, limit: int = 128) -> np.ndarray:
     return rank[inverse]
 
 
+def _by_cluster(cluster: np.ndarray, val: np.ndarray, n: int) -> list[np.ndarray]:
+    order = np.argsort(cluster, kind="stable")
+    return np.split(val[order], np.cumsum(np.bincount(cluster, minlength=n))[:-1])
+
+
+# ---------------------------------------------------------------- LZ77
+LENGTH_CONFIG = HybridUintConfig(1, 0, 0)
+
+
+def _write_config(bw: BitWriter, cfg: HybridUintConfig, log_alpha: int) -> None:
+    bw.write(ceil_log2(log_alpha + 1), cfg.split_exponent)
+    if cfg.split_exponent != log_alpha:
+        bw.write(ceil_log2(cfg.split_exponent + 1), cfg.msb_in_token)
+        bw.write(ceil_log2(cfg.split_exponent - cfg.msb_in_token + 1), cfg.lsb_in_token)
+
+
+def _with_events(ctx, val, start, length, dist, dist_ctx: int):
+    """(contexts, values, is a copy length) with copies in place of what they cover."""
+    edge = np.zeros(len(val) + 1, dtype=np.int64)
+    np.add.at(edge, start, 1)
+    np.add.at(edge, start + length, -1)
+    left = np.flatnonzero(np.cumsum(edge[:-1]) == 0)
+    at = np.concatenate((left, start, start))
+    order = np.lexsort((np.repeat([0, 1, 2], [len(left), len(start), len(start)]), at))
+    copy = np.repeat([False, True, False], [len(left), len(start), len(start)])
+    c = np.concatenate((ctx[left], ctx[start], np.full(len(start), dist_ctx)))
+    v = np.concatenate((val[left], length - MIN_LENGTH, dist))
+    return c[order], v[order], copy[order]
+
+
 # ---------------------------------------------------------------- the encoder
 class EntropyEncoder:
     """Turns (contexts, values) arrays into one entropy-coded stream.
@@ -334,23 +366,32 @@ class EntropyEncoder:
     known before anything is written.
     """
 
-    def __init__(self, num_contexts: int, streams):
+    def __init__(self, num_contexts: int, streams, lz77: bool = False):
+        """With ``lz77``, streams have a third array that marks copy lengths, each
+        followed by its distance in the last context."""
         self.num_contexts = num_contexts
+        self.lz77 = lz77
+        self.runs = self.covered = None  # set by with_copies
+        self.streams = streams
         ctx = np.concatenate([s[0] for s in streams]).astype(np.int64)
         val = np.concatenate([s[1] for s in streams]).astype(np.int64)
+        copy = np.concatenate([s[2] for s in streams]) if lz77 else np.zeros(len(val), dtype=bool)
         tok = tokenize(val, DEFAULT_CONFIG)[0]
+        first = int(tok.max(initial=0)) + 1
+        if lz77:
+            tok[copy] = first + tokenize(val[copy], LENGTH_CONFIG)[0]
         width = int(tok.max(initial=0)) + 1
         hists = np.bincount(ctx * width + tok, minlength=num_contexts * width).reshape(num_contexts, width)
         self.cmap = cluster_contexts(hists)
         cluster = self.cmap[ctx]
-        order = np.argsort(cluster, kind="stable")
-        bounds = np.cumsum(np.bincount(cluster, minlength=self.cmap.max() + 1))
-        values = np.split(val[order], bounds[:-1])
+        n = int(self.cmap.max()) + 1
+        values, lengths = _by_cluster(cluster[~copy], val[~copy], n), _by_cluster(cluster[copy], val[copy], n)
         num_streams = sum(len(s[0]) > 0 for s in streams)
-        plans = [self._plan(values, ans) for ans in (True, False)]
+        picks = self._configs(values, limit=223 if copy.any() else 255)
+        plans = [self._plan(picks, lengths, ans) for ans in (True, False)]
         costs = [plans[0][0] + 32 * num_streams, plans[1][0]]
         self.use_ans = costs[0] < costs[1]
-        _, self.configs, self.codes = plans[0 if self.use_ans else 1]
+        _, self.configs, self.codes, self.min_symbol = plans[0 if self.use_ans else 1]
         self.log_alpha_size = PREFIX_MAX_BITS
         if self.use_ans:
             size = max(len(h.freqs) for h in self.codes)
@@ -360,22 +401,36 @@ class EntropyEncoder:
         self.bits = head.bits_written + min(costs) - sum(c.header_bits for c in self.codes)
 
     @staticmethod
-    def _plan(values: list[np.ndarray], ans: bool):
-        """Best config and code per cluster: (total bits, configs, codes)."""
-        total, configs, codes = 0.0, [], []
+    def _configs(values: list[np.ndarray], limit: int):
+        """Per cluster: (raw bits, best config, token counts). Tokens stay within ``limit``."""
+        picks = []
         for v in values:
             best = None
             u, count = np.unique(v, return_counts=True)
             for cfg in _CONFIGS:
                 tok, nbits, _ = tokenize(u, cfg)
-                if ans and len(tok) and tok.max() > 255:
+                if len(tok) and tok.max() > limit:
                     continue
                 counts = np.bincount(tok, count).astype(np.int64) if len(u) else np.zeros(1, np.int64)
                 extra = float((nbits * count).sum())
                 rough = float(_entropy(counts.astype(np.float64)) + _description(counts)) + extra
                 if best is None or rough < best[0]:
-                    best = (rough, extra, cfg, counts.tolist())
-            _, extra, cfg, counts = best
+                    best = (rough, extra, cfg, counts)
+            picks.append(best[1:])
+        return picks
+
+    @staticmethod
+    def _plan(picks, lengths: list[np.ndarray], ans: bool):
+        """Codes for the picked configs: (total bits, configs, codes, first copy token)."""
+        total = 0.0
+        min_symbol = max([8] + [len(p[2]) for p in picks])
+        configs, codes = [], []
+        for (extra, cfg, counts), v in zip(picks, lengths):
+            if len(v):
+                tok, nbits, _ = tokenize(v, LENGTH_CONFIG)
+                extra += float(nbits.sum())
+                counts = np.concatenate((counts, np.zeros(min_symbol - len(counts), np.int64), np.bincount(tok)))
+            counts = counts.tolist()
             code = AnsHistogram(counts) if ans else PrefixCode(counts)
             if not ans:
                 bw = BitWriter()
@@ -386,11 +441,73 @@ class EntropyEncoder:
             total += code.cost + extra
             configs.append(cfg)
             codes.append(code)
-        return total, configs, codes
+        return total, configs, codes, min_symbol
+
+    def _token_costs(self, cluster: int, tok: np.ndarray) -> np.ndarray:
+        """Bits per token; unseen ones get a high price."""
+        code = self.codes[cluster]
+        if self.use_ans:
+            f = np.array(code.freqs, dtype=np.float64)
+            table = np.where(f > 0, 12 - np.log2(np.maximum(f, 1)), 14.0)
+        else:
+            table = np.array(code.lengths, dtype=np.float64)
+            if np.count_nonzero(table):
+                table[table == 0] = 14.0
+        return np.concatenate((table, [14.0]))[np.minimum(tok, len(table))]
+
+    def value_costs(self, ctx: np.ndarray, val: np.ndarray) -> np.ndarray:
+        """Bits to code each value as a literal."""
+        out = np.zeros(len(val))
+        cluster = self.cmap[ctx]
+        for c, cfg in enumerate(self.configs):
+            at = np.flatnonzero(cluster == c)
+            tok, nbits, _ = tokenize(val[at], cfg)
+            out[at] = self._token_costs(c, tok) + nbits
+        return out
+
+    def with_copies(self, multipliers: list[int], runs=None) -> "EntropyEncoder":
+        """An encoder that also uses LZ77, or ``self`` if that is not smaller.
+
+        ``multipliers`` holds the widest channel of each stream. ``runs`` are the
+        repeats of an earlier call for the same values.
+        """
+        best = coder = self
+        raw = self.streams
+        for _ in range(2):  # prices depend on the choice, so repeat it
+            costs = [coder.value_costs(c, v) for c, v in raw]
+            if runs is None:
+                runs = [find_runs(v, cost, m) if len(v) else () for (_, v), cost, m in zip(raw, costs, multipliers)]
+            if not any(len(r) for r in runs):
+                break
+
+            def copy_cost(length, dist):
+                tok, nbits, _ = tokenize(length - MIN_LENGTH, LENGTH_CONFIG)
+                if not coder.lz77:
+                    return 6.0 + nbits + np.where(dist < 120, 6.0, 4.0 + np.log2(dist + 1.0))
+                return 5.0 + nbits + coder.value_costs(np.full(len(dist), self.num_contexts), dist)
+
+            streams, covered = [], []
+            for (ctx, val), cost, m, r in zip(raw, costs, multipliers, runs):
+                start, length, dist = choose(val, cost, m, r, copy_cost)
+                covered.append((start, length))
+                streams.append(_with_events(ctx, val, start, length, distance_values(dist, m), self.num_contexts))
+            if not any(len(c[0]) for c in covered):
+                break
+            coder = EntropyEncoder(self.num_contexts + 1, streams, lz77=True)
+            coder.runs, coder.covered = runs, covered
+            if coder.bits < best.bits:
+                best = coder
+            elif best is not self:
+                break
+        return best
 
     def write_header(self, bw: BitWriter) -> None:
         """Write what the decoder's ``decode_histograms`` reads."""
-        bw.write_bool(False)  # LZ77 disabled
+        bw.write_bool(self.lz77)
+        if self.lz77:
+            write_u32(bw, self.min_symbol, Val(224), Val(512), Val(4096), BitsOffset(15, 8))
+            write_u32(bw, MIN_LENGTH, Val(3), Val(4), BitsOffset(2, 5), BitsOffset(8, 9))
+            _write_config(bw, LENGTH_CONFIG, 8)
         if self.num_contexts > 1:
             write_context_map(bw, self.cmap.tolist())
         bw.write_bool(not self.use_ans)
@@ -398,10 +515,7 @@ class EntropyEncoder:
         if self.use_ans:
             bw.write(2, log_alpha - 5)
         for cfg in self.configs:
-            bw.write(ceil_log2(log_alpha + 1), cfg.split_exponent)
-            if cfg.split_exponent != log_alpha:
-                bw.write(ceil_log2(cfg.split_exponent + 1), cfg.msb_in_token)
-                bw.write(ceil_log2(cfg.split_exponent - cfg.msb_in_token + 1), cfg.lsb_in_token)
+            _write_config(bw, cfg, log_alpha)
         if self.use_ans:
             for h in self.codes:
                 bw.append(h.header)
@@ -411,12 +525,19 @@ class EntropyEncoder:
         for code in self.codes:
             code.write(bw)
 
-    def write_symbols(self, bw: BitWriter, ctx: np.ndarray, val: np.ndarray) -> None:
+    def write_stream(self, bw: BitWriter, index: int) -> None:
+        """Write the ``index``-th of the streams given at the start."""
+        self.write_symbols(bw, *self.streams[index])
+
+    def write_symbols(self, bw: BitWriter, ctx: np.ndarray, val: np.ndarray, copy=None) -> None:
         cluster = self.cmap[ctx]
         tok, nbits, bits = (np.zeros(len(val), dtype=np.int64) for _ in range(3))
         for c, cfg in enumerate(self.configs):
             at = np.flatnonzero(cluster == c)
             tok[at], nbits[at], bits[at] = tokenize(val[at], cfg)
+        if copy is not None:
+            tok[copy], nbits[copy], bits[copy] = tokenize(val[copy], LENGTH_CONFIG)
+            tok[copy] += self.min_symbol
         rows = zip(cluster.tolist(), tok.tolist(), nbits.tolist(), bits.tolist())
         if self.use_ans:
             for h in self.codes:
