@@ -56,6 +56,21 @@ def shapes_antialiased():
     return shapes_flat(scale=4).resize((W, H), Image.LANCZOS)
 
 
+def shapes_box_aa():
+    """Antialiased by area, as browsers and vector programs do."""
+    return shapes_flat(scale=8).resize((W, H), Image.BOX)
+
+
+def icon_box_aa():
+    s = 8
+    im = Image.new("RGBA", (256 * s, 256 * s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((8 * s, 8 * s, 248 * s, 248 * s), 52 * s, fill=(88, 86, 214, 255))
+    d.ellipse((60 * s, 60 * s, 196 * s, 196 * s), fill=(255, 255, 255, 255))
+    d.polygon([(110 * s, 92 * s), (110 * s, 164 * s), (166 * s, 128 * s)], fill=(88, 86, 214, 255))
+    return im.resize((256, 256), Image.BOX)
+
+
 def bar_chart():
     im, d = _draw(bg=(255, 255, 255))
     rnd = random.Random(3)
@@ -156,7 +171,7 @@ def transparent_logo():
     return im.resize((W, H), Image.LANCZOS)
 
 
-SYNTHETIC = [shapes_flat, shapes_antialiased, bar_chart, dots_grid, noisy_shapes, text_page, photo_like,
+SYNTHETIC = [shapes_flat, shapes_antialiased, shapes_box_aa, icon_box_aa, bar_chart, dots_grid, noisy_shapes, text_page, photo_like,
              text_antialiased, ui_screen, gradient, line_plot, pixel_art, transparent_logo]
 
 

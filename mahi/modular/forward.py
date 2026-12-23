@@ -51,13 +51,15 @@ def forward_palette(planes: list[np.ndarray], max_colors: int):
     get nearby indices.
     """
     key = np.zeros(planes[0].shape, dtype=np.uint64)
+    low = min(int(p.min()) for p in planes)  # negative after a smooth layer
+    low = min(low, 0)
     for p in planes:
-        key = (key << np.uint64(16)) | p.astype(np.uint64)
+        key = (key << np.uint64(16)) | (p - low).astype(np.uint64)
     u, inverse = np.unique(key, return_inverse=True)
     if len(u) > max_colors:
         return None
     n = len(planes)
-    colors = np.stack([(u >> np.uint64(16 * (n - 1 - i))) & np.uint64(0xFFFF) for i in range(n)]).astype(np.int64)
+    colors = np.stack([(u >> np.uint64(16 * (n - 1 - i))) & np.uint64(0xFFFF) for i in range(n)]).astype(np.int64) + low
     order = np.lexsort((*colors[::-1], colors.sum(0)))
     rank = np.empty(len(u), dtype=np.int64)
     rank[order] = np.arange(len(u))

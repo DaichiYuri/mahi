@@ -25,14 +25,15 @@ from .tree import Node, bfs_order
 
 # Per effort: candidate predictors, properties, pixels to learn from, tree depth.
 _ALL_PROPS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+_ALL_PREDICTORS = [GRADIENT, WEIGHTED, SELECT, LEFT, TOP, AVERAGE4, ZERO]
 EFFORT_SETTINGS = {
-    1: dict(predictors=[GRADIENT], props=[4, 5, 9, 10, 11, 12], samples=40_000, depth=6, refs=0),
-    2: dict(predictors=[GRADIENT, WEIGHTED], props=_ALL_PROPS, samples=150_000, depth=24, refs=1),
-    3: dict(predictors=[GRADIENT, WEIGHTED, SELECT, LEFT, TOP, AVERAGE4, ZERO], props=_ALL_PROPS,
-            samples=600_000, depth=32, refs=2),
+    1: dict(predictors=[GRADIENT, LEFT, TOP], props=[4, 5, 9, 10, 11, 12], samples=20_000, depth=6, refs=0),
+    2: dict(predictors=_ALL_PREDICTORS, props=_ALL_PROPS, samples=60_000, depth=24, refs=2),
+    3: dict(predictors=_ALL_PREDICTORS, props=_ALL_PROPS, samples=600_000, depth=32, refs=2),
 }
 SPLIT_COST_BITS = 24.0   # a tree node and its context-map entry
 PRUNE_BITS = (24.0, 45.0, 80.0, 130.0)  # bits a split must save, tried in turn
+FLAT_THINNING = 8        # learn from at least one in this many trivially predicted pixels
 BUCKETS = 48             # split thresholds tried per property
 
 
@@ -261,53 +262,78 @@ def _edges(v: np.ndarray) -> np.ndarray:
 
 
 class _Learner:
-    def __init__(self, codes, edges, props, tokens, extra, predictors, scale, depth):
+    """Grows a tree over sampled pixels, each standing for ``weight`` real ones."""
+
+    def __init__(self, codes, edges, props, tokens, weight, predictors, depth, min_gain):
         self.codes, self.edges, self.props = codes, edges, props
-        self.predictors, self.scale, self.depth = predictors, scale, depth
+        self.predictors, self.depth, self.weight = predictors, depth, weight
         self.K, self.T = len(predictors), int(max(t.max() for t in tokens)) + 1
-        self.sym = [t.astype(np.int64) + k * self.T for k, t in enumerate(tokens)]
-        self.extra = [e.astype(np.float64) for e in extra]
-        n = np.arange(len(tokens[0]) + 1, dtype=np.float64)
+        self.sym = np.stack([t + k * self.T for k, t in enumerate(tokens)]).astype(np.int64)
+        n = np.arange(int(weight.sum()) + 1, dtype=np.float64)
         n[0] = 1
         self.xlogx = n * np.log2(n)
-        self.xlogx[0] = 0
+        # Raw bits that follow each token (DEFAULT_CONFIG).
+        t = np.arange(self.T)
+        self.raw = np.where(t < 16, 0, 3 + ((t - 16) >> 1)).astype(np.float64)
+        self.has_raw = self.T > 16
+        self.min_gain = min_gain
+
+    def _bits(self, hist, n):
+        """Bits to code histograms (last axis: tokens) with ``n`` symbols each."""
+        b = self.xlogx[n] - self.xlogx[hist].sum(-1)
+        return b + hist @ self.raw if self.has_raw else b
 
     def grow(self, idx: np.ndarray, depth: int = 0):
-        n, K, T = len(idx), self.K, self.T
-        sym = np.concatenate([s[idx] for s in self.sym])
-        extra = np.concatenate([e[idx] for e in self.extra])
-        total = np.bincount(sym, minlength=K * T).reshape(K, T)
-        eb = np.array([extra[k * n:(k + 1) * n].sum() for k in range(K)])
-        cost = self.xlogx[n] - self.xlogx[total].sum(1) + eb
+        K, T = self.K, self.T
+        sym, weight = self.sym[:, idx], self.weight[idx]
+        n = int(weight.sum())
+        thinned = n != len(idx)
+        weights = np.broadcast_to(weight, sym.shape).ravel() if thinned else None
+
+        def count(keys, size):
+            h = np.bincount(keys.ravel(), weights, size)
+            return h.astype(np.int64) if thinned else h
+
+        total = count(sym, K * T).reshape(K, T)
+        cost = self._bits(total, n)
         k = int(cost.argmin())
-        leaf = ("leaf", self.predictors[k], float(cost[k]) * self.scale)
-        if depth >= self.depth or cost[k] * self.scale <= SPLIT_COST_BITS:
+        leaf = ("leaf", self.predictors[k], float(cost[k]))
+        if depth >= self.depth or cost[k] <= self.min_gain:
             return leaf
-        best = (cost[k] - SPLIT_COST_BITS / self.scale, None)
-        which = np.repeat(np.arange(K), n)
+        best = (cost[k] - self.min_gain, None)
+        # Tokens no pixel here has cannot matter: leave them out.
+        used = np.flatnonzero(total.any(0))
+        t = len(used)
+        rank = np.zeros(T, dtype=np.int64)
+        rank[used] = np.arange(t)
+        sym = rank[sym % T] + (np.arange(K) * t)[:, None]
+        small = total[:, used]
+        raw = self.raw[used]
+        has_raw = raw.any()
         for j, code in enumerate(self.codes):
             c = code[idx].astype(np.int64)
             lo, hi = int(c.min()), int(c.max())
             if lo == hi:
                 continue
-            c = np.tile(c - lo, K)
             q = hi - lo + 1
-            hist = np.bincount(c * (K * T) + sym, minlength=q * K * T).reshape(q, K, T)
-            low = hist.cumsum(0)[:-1]                       # property <= threshold
-            ebl = np.bincount(c * K + which, extra, minlength=q * K).reshape(q, K).cumsum(0)[:-1]
-            nl = low[:, 0, :].sum(1)
-            cl = self.xlogx[nl][:, None] - self.xlogx[low].sum(2) + ebl
-            ch = self.xlogx[n - nl][:, None] - self.xlogx[total - low].sum(2) + eb - ebl
-            both = cl.min(1) + ch.min(1)
-            t = int(both.argmin())
-            if both[t] < best[0]:
-                best = (both[t], (j, lo + t))
+            low = count(sym + (c - lo) * (K * t), q * K * t).reshape(q, K, t).cumsum(0)[:-1]
+            high = small - low
+            nl = low[:, 0].sum(1)
+            both = -self.xlogx[low].sum(2)
+            rest = -self.xlogx[high].sum(2)
+            if has_raw:
+                both += low @ raw
+                rest += high @ raw
+            both = both.min(1) + rest.min(1) + self.xlogx[nl] + self.xlogx[n - nl]
+            at = int(both.argmin())
+            if both[at] < best[0]:
+                best = (both[at], (j, lo + at))
         if best[1] is None:
             return leaf
-        j, t = best[1]
-        high = self.codes[j][idx] > t
-        return ("split", self.props[j], int(self.edges[j][t]),
-                self.grow(idx[high], depth + 1), self.grow(idx[~high], depth + 1), leaf)
+        j, at = best[1]
+        above = self.codes[j][idx] > at
+        return ("split", self.props[j], int(self.edges[j][at]),
+                self.grow(idx[above], depth + 1), self.grow(idx[~above], depth + 1), leaf)
 
 
 def prune(t, penalty: float):
@@ -322,39 +348,52 @@ def prune(t, penalty: float):
     return (*t[:3], left, right, leaf), cl + cr + penalty
 
 
+def _sample(tokens: list[np.ndarray], budget: int):
+    """Pixels to learn from, how many each stands for, and that number for the
+    unpredictable ones. Noise gains as much per sample, so it scales the least gain
+    a split must show.
+
+    Pixels that every predictor gets right carry little information, and flat
+    images consist of them, so they are thinned out more.
+    """
+    n = len(tokens[0])
+    easy = np.ones(n, dtype=bool)
+    for t in tokens:
+        easy &= t == 0
+    weight = np.empty(n, dtype=np.int64)
+    hard = max(1, -(-np.count_nonzero(~easy) // budget))
+    weight[~easy] = hard
+    weight[easy] = max(1, min(FLAT_THINNING, 4 * np.count_nonzero(easy) // budget))
+    keep = np.random.default_rng(0).random(n) * weight < 1
+    if not keep.any():
+        keep[0] = True
+    return np.flatnonzero(keep), weight[keep], hard
+
+
 def learn_subtree(units: list[Unit], settings: dict):
     if units[0].is_meta:  # palettes and glyph sheets are small
         settings = dict(settings, predictors=[ZERO, LEFT, TOP, GRADIENT], refs=0,
                         props=[p for p in settings["props"] if p != 15])
     predictors = settings["predictors"]
-    total = sum(u.channels[u.ci].a.size for u in units)
-    step = max(1, -(-total // settings["samples"]))
-    picks = [np.arange(0, u.channels[u.ci].a.size, step) for u in units]
-    if step > 1:  # one random pixel per step, so no column is favoured
-        rng = np.random.default_rng(0)
-        picks = [np.minimum(p + rng.integers(0, step, len(p)), u.channels[u.ci].a.size - 1)
-                 for p, u in zip(picks, units)]
-    tokens, extra = [], []
-    for p in predictors:
-        v = np.concatenate([u.channels[u.ci].features().residual(p)[s] for u, s in zip(units, picks)])
-        tok, nbits, _ = tokenize(v, DEFAULT_CONFIG)
-        tokens.append(tok)
-        extra.append(nbits)
-    n = len(tokens[0])
-    if n == 0:
+    if not any(u.channels[u.ci].a.size for u in units):
         return ("leaf", GRADIENT, 0.0)
+    tokens = [np.concatenate([tokenize(u.channels[u.ci].features().residual(p), DEFAULT_CONFIG)[0]
+                              for u in units]) for p in predictors]
+    pick, weight, hard = _sample(tokens, settings["samples"])
+    tokens = [t[pick] for t in tokens]
     num_refs = min(settings["refs"], units[0].ci)
     props = settings["props"] + list(range(NUM_NONREF_PROPERTIES, NUM_NONREF_PROPERTIES + 4 * num_refs))
     codes, edges, kept = [], [], []
     for p in props:
-        v = np.concatenate([unit_prop(u, p)[s] for u, s in zip(units, picks)])
+        v = np.concatenate([unit_prop(u, p) for u in units])[pick]
         e = _edges(v)
         if len(e):
             kept.append(p)
             edges.append(e)
             codes.append(np.searchsorted(e, v, side="left").astype(np.uint8))
-    learner = _Learner(codes, edges, kept, tokens, extra, predictors, total / n, settings["depth"])
-    return learner.grow(np.arange(n))
+    learner = _Learner(codes, edges, kept, tokens, weight, predictors, settings["depth"],
+                       SPLIT_COST_BITS * hard)
+    return learner.grow(np.arange(len(pick)))
 
 
 def learn_trees(units: list[Unit], effort: int) -> list["LearnedTree"]:

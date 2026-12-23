@@ -23,6 +23,8 @@ shapes can never make a file bigger.
 
 from __future__ import annotations
 
+from functools import partial
+
 import numpy as np
 
 from .bitstream import BitWriter
@@ -41,11 +43,13 @@ from .modular.transforms import SHAPES, Transform
 from .modular.tree import tree_tokens, NUM_TREE_CONTEXTS
 from .shapes import ShapeLayer
 
+GROUP_SHIFT = 3    # 1024x1024 groups, the largest: fewer borders that break prediction
 MAX_PALETTE = 4096
 MAX_PLACES = 60000
 FINALISTS = 3
 GLYPH_CORES = (0.0, 0.35, 0.6)  # contrast that separates touching letters, tried in turn
 SURE_PALETTE = 64  # with at most this many colours, do not even try without
+DIRECT_GAIN = 0.8  # full effort helps colour channels this much more than palette indices
 HOPELESS = 1.25    # skip shapes if palette coding is this much bigger than direct coding
 
 
@@ -117,48 +121,75 @@ def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
     bw.zero_pad_to_byte()
 
     # ---- frame header -------------------------------------------------------
-    FrameHeader.write_lossless_modular(bw, num_extra=nch - nc, group_size_shift=1)
-    fh = FrameHeader(width=w, height=h, group_size_shift=1)
+    FrameHeader.write_lossless_modular(bw, num_extra=nch - nc, group_size_shift=GROUP_SHIFT)
+    fh = FrameHeader(width=w, height=h, group_size_shift=GROUP_SHIFT)
     dim = FrameDimensions(fh)
 
-    # ---- candidates: keep the smallest ------------------------------------
-    best = None
+    # ---- candidates: rank all with quick trees, finish the best few ---------
+    ranked = _candidates(planes, [], nc, dim, palette, shapes, jxl)
+    if not jxl and shapes is None and bits == 8 and max(w, h) < 1 << 14:
+        from .smoothfit import find_smooth
+        layer = find_smooth(planes, bits, nch > nc)
+        if layer is not None:
+            left = [p - np.array(c, dtype=np.int64) for p, c in zip(planes, layer.paint(w, h))]
+            before = [Transform(SHAPES, layer=layer)]
+            plain = min(c[0] for c in _candidates(planes, [], nc, dim, palette, False, jxl))
+            # Looking for stamps and hard shapes on top is slow: only if it helped.
+            ranked += _candidates(left, before, nc, dim, palette, False, jxl, below=plain)
+    ranked.sort(key=lambda c: c[0])
+    if effort == 1:
+        return ranked[0][1](1).write(bw)
+    return min((c[1](effort) for c in ranked[:FINALISTS]), key=lambda p: p.bits).write(bw)
+
+
+def _candidates(planes, before, nc: int, dim: FrameDimensions, palette, shapes, jxl, below=None):
+    """Ways to code ``planes``, which the transforms ``before`` produced.
+
+    Each is (expected bits, function from effort to FramePlan). With ``below``,
+    layers are only searched for if something simpler is expected to be smaller.
+    """
+    h, w = planes[0].shape
+    nch = len(planes)
+    out = []
     pal = None
+
+    def add(channels, nb_meta, transforms, gain=1.0):
+        def plan(e):
+            return FramePlan(channels, nb_meta, transforms, dim, e)
+        out.append((plan(1).bits * gain, plan))
+
     if palette is not False:
         limit = 1 << 16 if palette else min(MAX_PALETTE, max(16, (w * h) // 8))
         pal = forward_palette(planes, limit)
     if pal is not None:
-        best = pal_plan = FramePlan([pal[1], EncChannel(pal[2])], 1, [pal[0]], dim, effort)
+        add([pal[1], EncChannel(pal[2])], 1, before + [pal[0]])
     if pal is None or (palette is None and nch > 1 and pal[1].w > SURE_PALETTE):
-        direct, transforms = planes, []
+        direct, transforms = planes, before
         if nc == 3:
             rct = best_rct(planes[:3])
             if rct:
                 direct = forward_rct(planes[:3], rct) + planes[3:]
-                transforms = [rct_transform(rct)]
-        plan = FramePlan([EncChannel(p) for p in direct], 0, transforms, dim, effort)
-        if best is None or plan.bits < best.bits:
-            best = plan
-    can_shape = not jxl and (pal is not None or nch == 1) and max(w, h) < 1 << 15
+                transforms = before + [rct_transform(rct)]
+        add([EncChannel(p) for p in direct], 0, transforms, DIRECT_GAIN)
+    can_shape = not jxl and (pal is not None or (nch == 1 and not before)) and max(w, h) < 1 << 15
     if shapes and not can_shape:
         raise ValueError("a shape layer needs a grey or palette image and the .mahi format")
-    if can_shape and not shapes and pal is not None and pal_plan.bits > HOPELESS * best.bits:
+    best = min(c[0] for c in out)
+    if below is not None:
+        shapes = None if best < below else False
+    if can_shape and not shapes and pal is not None and out[0][0] > HOPELESS * best:
         can_shape = False  # shapes work on palette indices, which are far behind here
     if can_shape and shapes is not False:
-        plan = _best_shape_plan(pal, planes, dim, effort, force=bool(shapes))
-        if plan is not None and (shapes or plan.bits < best.bits):
-            best = plan
-    return best.write(bw)
+        found = _shape_candidates(pal, before, planes, dim, force=bool(shapes))
+        out = found if shapes else out + found
+    return out
 
 
-def _best_shape_plan(pal, planes, dim: FrameDimensions, effort: int, force: bool):
-    """The best plan with a shape layer, or None if there is nothing to try.
-
-    Candidates are ranked at effort 1, and only the best few get the full effort.
-    """
+def _shape_candidates(pal, before, planes, dim: FrameDimensions, force: bool):
+    """Candidates with a layer of stamps and hard shapes. With ``force``, at least one."""
     from .shapefit import CostModel, find_shapes
     from .stampfit import build_stamps, find_glyphs, find_tiles
-    meta, index, transforms = ([pal[1]], pal[2], [pal[0]]) if pal else ([], planes[0], [])
+    meta, index, transforms = ([pal[1]], pal[2], before + [pal[0]]) if pal else ([], planes[0], before)
 
     def plan(layer, e):
         residual = index - np.array(layer.paint(dim.xsize, dim.ysize), dtype=np.int64)
@@ -196,9 +227,7 @@ def _best_shape_plan(pal, planes, dim: FrameDimensions, effort: int, force: bool
         ranked.append((plan(layer, 1).bits, layer))
     if force and len(ranked) == 1:
         ranked.append((0, ShapeLayer(0, [], 1, 1)))
-    ranked = sorted(ranked[1:] if force else ranked, key=lambda r: r[0])[:FINALISTS]
-    plans = [plan(layer, effort) for _, layer in ranked if layer]
-    return min(plans, key=lambda p: p.bits, default=None)
+    return [(bits, partial(plan, layer)) for bits, layer in ranked[1:]]
 
 
 class FramePlan:
