@@ -101,19 +101,19 @@ def test_roundtrip(case):
     for w, h, nc, alpha, bits, kind in [case]:
         img = _make_image(w, h, nc, alpha, bits, kind)
         for effort in (1, 2):
-            data = mahi.encode(img, effort=effort)
+            data = mahi.encode(img, effort=effort, libjxl=False)
             out = mahi.decode(data)
             assert out.planes == img.planes, (w, h, nc, alpha, bits, kind, effort)
             if lib:
                 import imagecodecs
-                jxl = mahi.encode(img, effort=effort, jxl=True)
+                jxl = mahi.encode(img, effort=effort, jxl=True, libjxl=False)
                 got = imagecodecs.jpegxl_decode(jxl).reshape(-1).tolist()
                 assert got == _pixels(img), ("libjxl", w, h, nc, alpha, bits, kind, effort)
 
 
 def test_roundtrip_effort3_small():
     img = _make_image(40, 30, 3, 1, 8, "smooth")
-    assert mahi.decode(mahi.encode(img, effort=3)).planes == img.planes
+    assert mahi.decode(mahi.encode(img, effort=3, libjxl=False)).planes == img.planes
 
 
 def test_png_io():
@@ -125,7 +125,7 @@ def test_png_io():
 
 
 def test_truncated_input_raises():
-    data = mahi.encode(_make_image(20, 20, 3, 0, 8, "smooth"))
+    data = mahi.encode(_make_image(20, 20, 3, 0, 8, "smooth"), libjxl=False)
     for cut in (1, 5, len(data) // 2, len(data) - 1):
         try:
             mahi.decode(data[:cut])

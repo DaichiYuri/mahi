@@ -187,17 +187,46 @@ def write_pnm(img: JxlImage) -> bytes:
     return head + bytes(body)
 
 
+def read_with_pillow(data: bytes) -> JxlImage:
+    """JPEG, WebP, BMP, GIF, ...: decoded to the pixels a PNG of it would hold."""
+    import io
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raise ValueError("unsupported input format (install pillow for more than PNG and PNM)") from None
+    try:
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        if im.mode in ("1", "L"):
+            im = im.convert("L")
+        elif "A" in im.getbands() or "transparency" in im.info:
+            im = im.convert("RGBA")
+        elif im.mode in ("RGB", "P", "CMYK", "YCbCr"):
+            im = im.convert("RGB")
+        else:
+            raise ValueError(f"unsupported pixel format {im.mode}")
+    except (OSError, SyntaxError) as exc:
+        raise ValueError(f"unsupported or damaged image: {exc}") from None
+    raw, n, w = im.tobytes(), len(im.getbands()), im.width
+    planes = [[list(raw[y * w * n + c:(y + 1) * w * n:n]) for y in range(im.height)] for c in range(n)]
+    return JxlImage(w, im.height, planes, 8, 1 if n == 1 else 3, n == 4)
+
+
 def read_image(path: str) -> JxlImage:
-    data = open(path, "rb").read()
+    return read_image_bytes(open(path, "rb").read())
+
+
+def read_image_bytes(data: bytes) -> JxlImage:
     if data.startswith(PNG_SIGNATURE):
         return read_png(data)
     if data[:2] in (b"P5", b"P6"):
         return read_pnm(data)
-    raise ValueError(f"{path}: unsupported input format (use PNG, PGM or PPM)")
+    return read_with_pillow(data)
 
 
 def write_image(path: str, img: JxlImage) -> None:
     lower = path.lower()
+    if not lower.endswith((".png", ".pgm", ".ppm", ".pnm")):
+        raise ValueError(f"{path}: can only write PNG, PGM and PPM")
     if lower.endswith((".pgm", ".ppm", ".pnm")):
         data = write_pnm(img)
     else:

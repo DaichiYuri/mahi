@@ -80,6 +80,7 @@ class AnsHistogram:
     """One cluster's frequency table: its description, cost and encode table."""
 
     def __init__(self, counts: list[int]):
+        self.log_alpha_size = 0  # of the encode table, once built
         self.header = BitWriter()
         used = [i for i, c in enumerate(counts) if c]
         total = sum(counts)
@@ -125,8 +126,15 @@ class AnsHistogram:
         self.freqs, self.header = best
         self.cost = cost(best)
 
+    @property
+    def header_bits(self) -> int:
+        return self.header.bits_written
+
     def build_encode_table(self, log_alpha_size: int) -> None:
         """slots[sym][offset] = the 12-bit state slot the decoder maps back."""
+        if self.log_alpha_size == log_alpha_size:
+            return
+        self.log_alpha_size = log_alpha_size
         t = AliasTable(self.freqs, log_alpha_size)
         self.slots = [[0] * f for f in self.freqs]
         for res in range(ANS_TAB_SIZE):
@@ -137,8 +145,9 @@ class AnsHistogram:
                 self.slots[i][pos] = res
 
 
-def write_ans_symbols(bw: BitWriter, symbols: list[tuple[AnsHistogram, int, int, int]]) -> None:
-    """Write (histogram, token, nbits, bits) tuples as one ANS stream.
+def write_ans_symbols(bw: BitWriter, hists: list[AnsHistogram],
+                      symbols: list[tuple[int, int, int, int]]) -> None:
+    """Write (histogram index, token, nbits, bits) tuples as one ANS stream.
 
     ANS is last-in first-out: code backwards, then emit the chunks forwards.
     """
@@ -146,15 +155,16 @@ def write_ans_symbols(bw: BitWriter, symbols: list[tuple[AnsHistogram, int, int,
         return
     state = ANS_SIGNATURE << 16
     chunks = []
+    freqs, slots = [h.freqs for h in hists], [h.slots for h in hists]
     for hist, token, nbits, bits in reversed(symbols):
         if nbits:
             chunks.append((nbits, bits))
-        f = hist.freqs[token]
+        f = freqs[hist][token]
         if (state >> (32 - ANS_LOG_TAB_SIZE)) >= f:
             chunks.append((16, state & 0xFFFF))
             state >>= 16
         q, r = divmod(state, f)
-        state = (q << ANS_LOG_TAB_SIZE) | hist.slots[token][r]
+        state = (q << ANS_LOG_TAB_SIZE) | slots[hist][token][r]
     bw.write(32, state)
     for nbits, bits in reversed(chunks):
         bw.write(nbits, bits)

@@ -312,10 +312,10 @@ def _circle_from_outline(solid: np.ndarray):
     return (cx, cy, r) if r < 2 * max(solid.shape) else None
 
 
-def find_shapes(rows: list[list[int]]) -> list[ShapeLayer]:
+def find_shapes(plane: np.ndarray) -> list[ShapeLayer]:
     """Fit shapes to one channel of non-negative integers.
 
     Returns one candidate layer per round, each extending the one before. The
     fitter's score is an estimate, so the encoder tries them all for real.
     """
-    return ShapeFitter(np.array(rows, dtype=np.int32)).run()
+    return ShapeFitter(plane.astype(np.int32)).run()

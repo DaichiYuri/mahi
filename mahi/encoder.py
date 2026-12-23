@@ -23,7 +23,7 @@ shapes can never make a file bigger.
 
 from __future__ import annotations
 
-from array import array
+import numpy as np
 
 from .bitstream import BitWriter
 from .decoder import JxlImage
@@ -33,22 +33,51 @@ from .frame_header import FrameHeader, FrameDimensions, write_toc
 from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, BitDepth, ColorEncoding, ExtraChannelInfo,
                       ImageMetadata, COLORSPACE_GRAY, EC_ALPHA, write_size_header,
                       write_custom_transform_data)
-from .modular.encode import Unit, build_tree, encode_unit
-from .modular.image import Channel, ModularImage
+from .libjxl import libjxl_encode
+from .modular.encode import EncChannel, Unit, learn_trees
+from .modular.forward import best_rct, forward_palette, forward_rct, rct_transform
 from .modular.predict import WeightedHeader
-from .modular.transforms import SHAPES, Transform, forward_palette, forward_ycocg
+from .modular.transforms import SHAPES, Transform
 from .modular.tree import tree_tokens, NUM_TREE_CONTEXTS
 from .shapes import ShapeLayer
 
+MAX_PALETTE = 4096
+MAX_PLACES = 60000
+FINALISTS = 3
+GLYPH_CORES = (0.0, 0.35, 0.6)  # contrast that separates touching letters, tried in turn
+SURE_PALETTE = 64  # with at most this many colours, do not even try without
+HOPELESS = 1.25    # skip shapes if palette coding is this much bigger than direct coding
 
-def encode(image: JxlImage, effort: int = 2, palette: bool | None = None,
-           shapes: bool | None = None, jxl: bool = False) -> bytes:
+
+def encode(image: JxlImage, **options) -> bytes:
     """Losslessly encode ``image`` and return the file's bytes.
 
-    ``effort`` 1 is fastest (fixed Gradient predictor), 2 learns a small
-    MA tree, and 3 adds the weighted predictor and a deeper tree.
-    ``palette`` forces the palette transform on or off (default: on when
-    the image has few distinct colours).
+    Takes the options of :func:`encode_own`, plus ``libjxl``: None also encodes
+    with libjxl if it is installed and keeps that when it is smaller, False never
+    does. libjxl is skipped when ``shapes`` or ``palette`` is forced.
+    """
+    return encode_with_info(image, **options)[0]
+
+
+def encode_with_info(image: JxlImage, libjxl: bool | None = None, **options) -> tuple[bytes, str]:
+    """Like :func:`encode`, but also says who made the file: "mahi" or "libjxl"."""
+    data = encode_own(image, **options)
+    if libjxl is None and not options.get("shapes") and options.get("palette") is None:
+        other = libjxl_encode(image, options.get("effort", 2), below=len(data))
+        if other is not None:
+            signature = CODESTREAM_SIGNATURE if options.get("jxl") else MAHI_SIGNATURE
+            return signature + other[2:], "libjxl"
+    return data, "mahi"
+
+
+def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
+               shapes: bool | None = None, jxl: bool = False) -> bytes:
+    """Encode with this package's own encoder only.
+
+    ``effort`` 1 learns a small tree for one predictor, 2 a deep tree with the
+    weighted predictor, and 3 tries more predictors and learns from more pixels.
+    ``palette`` forces the palette transform on or off (default: whatever is
+    smaller).
     ``shapes`` None keeps the shape layer only if it makes the file smaller,
     False never tries it, and True keeps it even if it is bigger.
     ``jxl`` writes a standard JPEG XL file, which cannot hold shapes.
@@ -65,14 +94,11 @@ def encode(image: JxlImage, effort: int = 2, palette: bool | None = None,
     bits = image.bits_per_sample
     if not 1 <= bits <= 16:
         raise ValueError("bits_per_sample must be between 1 and 16")
-    maxval = (1 << bits) - 1
-    for plane in image.planes:
-        if len(plane) != h or any(len(r) != w for r in plane):
-            raise ValueError("plane size does not match width/height")
-        for r in plane:
-            for v in r:
-                if not 0 <= v <= maxval:
-                    raise ValueError(f"sample {v} out of range for {bits}-bit image")
+    planes = [np.array(p, dtype=np.int64) for p in image.planes]
+    if any(p.shape != (h, w) for p in planes):
+        raise ValueError("plane size does not match width/height")
+    if any(p.min() < 0 or p.max() >= 1 << bits for p in planes):
+        raise ValueError(f"sample out of range for {bits}-bit image")
 
     bw = BitWriter()
     bw.append_bytes(CODESTREAM_SIGNATURE if jxl else MAHI_SIGNATURE)
@@ -95,119 +121,165 @@ def encode(image: JxlImage, effort: int = 2, palette: bool | None = None,
     fh = FrameHeader(width=w, height=h, group_size_shift=1)
     dim = FrameDimensions(fh)
 
-    # ---- modular image and transforms ------------------------------------------
-    full = ModularImage(w, h, bits, 0)
-    full.channels = [Channel(w, h, rows=[list(r) for r in plane]) for plane in image.planes]
-    transforms = []
-    max_colors = min(1024, max(16, (w * h) // 8))
-    t = None
+    # ---- candidates: keep the smallest ------------------------------------
+    best = None
+    pal = None
     if palette is not False:
-        t = forward_palette(full, 0, nch, max_colors if palette is None else 1 << 16)
-    if t is None and nc == 3:
-        t = forward_ycocg(full, 0)
-    if t is not None:
-        transforms.append(t)
-
-    use_shapes = shapes is not False and not jxl and len(full.channels) == full.nb_meta_channels + 1
-    if not use_shapes:
-        if shapes:
-            raise ValueError("a shape layer needs a grey or palette image and the .mahi format")
-        return _encode_frame(bw, full, transforms, dim, effort)
-    plain = None if shapes else _encode_frame(bw, full, transforms, dim, effort)
-    from .shapefit import find_shapes  # numpy and scikit-image: only needed here
-    channel = full.channels[-1]
-    rows = channel.rows
-    best = plain
-    layers = find_shapes(rows)
-    if shapes and not layers:
-        layers = [ShapeLayer(0, [], 1, 1)]
-    for layer in layers:
-        channel.rows = [r[:] for r in rows]
-        layer.add_to(channel.rows, -1)
-        data = _encode_frame(bw, full, transforms + [Transform(SHAPES, layer=layer)], dim, effort)
-        if best is None or len(data) < len(best):
-            best = data
-    return best
+        limit = 1 << 16 if palette else min(MAX_PALETTE, max(16, (w * h) // 8))
+        pal = forward_palette(planes, limit)
+    if pal is not None:
+        best = pal_plan = FramePlan([pal[1], EncChannel(pal[2])], 1, [pal[0]], dim, effort)
+    if pal is None or (palette is None and nch > 1 and pal[1].w > SURE_PALETTE):
+        direct, transforms = planes, []
+        if nc == 3:
+            rct = best_rct(planes[:3])
+            if rct:
+                direct = forward_rct(planes[:3], rct) + planes[3:]
+                transforms = [rct_transform(rct)]
+        plan = FramePlan([EncChannel(p) for p in direct], 0, transforms, dim, effort)
+        if best is None or plan.bits < best.bits:
+            best = plan
+    can_shape = not jxl and (pal is not None or nch == 1) and max(w, h) < 1 << 15
+    if shapes and not can_shape:
+        raise ValueError("a shape layer needs a grey or palette image and the .mahi format")
+    if can_shape and not shapes and pal is not None and pal_plan.bits > HOPELESS * best.bits:
+        can_shape = False  # shapes work on palette indices, which are far behind here
+    if can_shape and shapes is not False:
+        plan = _best_shape_plan(pal, planes, dim, effort, force=bool(shapes))
+        if plan is not None and (shapes or plan.bits < best.bits):
+            best = plan
+    return best.write(bw)
 
 
-def _encode_frame(head: BitWriter, full: ModularImage, transforms, dim: FrameDimensions,
-                  effort: int) -> bytes:
-    """Code the transformed channels; returns ``head`` + TOC + sections."""
-    bw = BitWriter()
-    bw.append(head)
+def _best_shape_plan(pal, planes, dim: FrameDimensions, effort: int, force: bool):
+    """The best plan with a shape layer, or None if there is nothing to try.
 
-    # ---- split channels into streams --------------------------------------
-    gd = dim.group_dim
-    first_big = len(full.channels)
-    for c in range(full.nb_meta_channels, len(full.channels)):
-        if full.channels[c].w > gd or full.channels[c].h > gd:
-            first_big = c
+    Candidates are ranked at effort 1, and only the best few get the full effort.
+    """
+    from .shapefit import CostModel, find_shapes
+    from .stampfit import build_stamps, find_glyphs, find_tiles
+    meta, index, transforms = ([pal[1]], pal[2], [pal[0]]) if pal else ([], planes[0], [])
+
+    def plan(layer, e):
+        residual = index - np.array(layer.paint(dim.xsize, dim.ysize), dtype=np.int64)
+        sheet = [EncChannel(layer.stamps.sheet, -1, -1)] if layer.stamps else []
+        return FramePlan(sheet + meta + [EncChannel(residual)], len(sheet + meta),
+                         transforms + [Transform(SHAPES, layer=layer)], dim, e)
+
+    plain = FramePlan(meta + [EncChannel(index)], len(meta), transforms, dim, 1)
+    # What one pixel of detail costs, to judge which repeats are worth a stamp.
+    detail = np.count_nonzero(CostModel.classes(index, 0)) or 1
+    price = plain.bits / detail
+    value_bits, coord_bits = max(1, int(index.max()).bit_length()), max(index.shape).bit_length()
+    background = int(np.bincount(index.ravel()).argmax())
+    colors = pal[1].a if pal else np.arange(1 << value_bits)[None]
+    finders = [lambda t, c=c: find_glyphs(t, price, colors, c) for c in GLYPH_CORES]
+    finders.append(lambda t: find_tiles(t, price))
+    stamps, groups, target, ranked = None, [], index, [(plain.bits, None)]
+    while finders:  # each step adds the finder that helps most on what is left
+        step = None
+        for finder in finders:
+            found = finder(target)
+            if not found or sum(len(g) for g in groups + found[0]) > MAX_PLACES:
+                continue
+            layer = ShapeLayer(background, [], value_bits, coord_bits, build_stamps(groups + found[0]))
+            bits = plan(layer, 1).bits
+            if bits < min(r[0] for r in ranked):
+                ranked.append((bits, layer))
+                step = (finder, layer.stamps, groups + found[0], found[1])
+        if step is None:
             break
-    units = [Unit(full.channels, c, dim.global_stream_id(), (False, c))
-             for c in range(first_big) if full.channels[c].w and full.channels[c].h]
-    groups = []  # per group: list of units (empty if nothing to code)
-    for g in range(dim.num_groups):
-        gx, gy = (g % dim.xsize_groups) * gd, (g // dim.xsize_groups) * gd
-        chans = []
-        for fc in full.channels[first_big:]:
-            cw, chh = min(gd, fc.w - gx), min(gd, fc.h - gy)
-            chans.append(Channel(cw, chh, fc.hshift, fc.vshift,
-                                 [fc.rows[gy + y][gx:gx + cw] for y in range(chh)]))
-        sid = dim.pass_group_stream_id(g, 0)
-        groups.append([Unit(chans, c, sid, (True, c)) for c in range(len(chans))])
+        finders.remove(step[0])
+        _, stamps, groups, target = step
+    for layer in find_shapes(target):
+        layer.stamps, layer.value_bits = stamps, value_bits
+        ranked.append((plan(layer, 1).bits, layer))
+    if force and len(ranked) == 1:
+        ranked.append((0, ShapeLayer(0, [], 1, 1)))
+    ranked = sorted(ranked[1:] if force else ranked, key=lambda r: r[0])[:FINALISTS]
+    plans = [plan(layer, effort) for _, layer in ranked if layer]
+    return min(plans, key=lambda p: p.bits, default=None)
 
-    # ---- MA tree and residual symbols ---------------------------------------
-    wp_header = WeightedHeader()
-    tree = build_tree(units + [u for us in groups for u in us], effort, wp_header)
-    num_leaves = sum(1 for n in tree if n.prop < 0)
-    tree_syms = tree_tokens(tree)
-    tree_enc = EntropyEncoder(NUM_TREE_CONTEXTS)
-    tree_enc.add_all(tree_syms)
 
-    def stream_symbols(us):
-        ctxs, vals = array("H"), array("Q")
-        for u in us:
-            encode_unit(u, tree, wp_header, ctxs, vals)
-        return ctxs, vals
+class FramePlan:
+    """Transformed channels plus their learned tree and codes.
 
-    global_syms = stream_symbols(units)
-    group_syms = [stream_symbols(us) for us in groups]
-    data_enc = EntropyEncoder(num_leaves, num_streams=bool(units) + sum(1 for us in groups if us))
-    for ctxs, vals in [global_syms] + group_syms:
-        data_enc.add_all(zip(ctxs, vals))
+    ``bits`` is the size of the frame's sections, known without writing them,
+    so many alternatives can be compared cheaply.
+    """
 
-    # ---- sections -----------------------------------------------------------
-    lf = BitWriter()
-    lf.write_bool(True)        # LF dequantisation: all default (unused by modular)
-    lf.write_bool(True)        # a global MA tree follows
-    tree_enc.write_header(lf)
-    tree_enc.write_symbols(lf, tree_syms)
-    data_enc.write_header(lf)
-    _write_group_header(lf, transforms)
-    data_enc.write_symbols(lf, zip(*global_syms))
+    def __init__(self, channels: list[EncChannel], nb_meta: int, transforms, dim: FrameDimensions,
+                 effort: int):
+        self.dim = dim
+        self.transforms = transforms
+        gd = dim.group_dim
+        first_big = next((c for c in range(nb_meta, len(channels))
+                          if channels[c].w > gd or channels[c].h > gd), len(channels))
+        units = [Unit(channels, c, dim.global_stream_id(), (False, c))
+                 for c in range(first_big) if channels[c].a.size]
+        groups = []  # per group: list of units (empty if nothing to code)
+        for g in range(dim.num_groups):
+            gx, gy = (g % dim.xsize_groups) * gd, (g // dim.xsize_groups) * gd
+            chans = [EncChannel(c.a[gy:gy + gd, gx:gx + gd], c.hshift, c.vshift) for c in channels[first_big:]]
+            sid = dim.pass_group_stream_id(g, 0)
+            groups.append([Unit(chans, c, sid, (True, c)) for c in range(len(chans))])
 
-    group_writers = []
-    for us, (ctxs, vals) in zip(groups, group_syms):
-        gw = BitWriter()
-        if us:
-            _write_group_header(gw, [])
-            data_enc.write_symbols(gw, zip(ctxs, vals))
-        group_writers.append(gw)
+        head = BitWriter()
+        _write_group_header(head, transforms)
+        self.bits = float("inf")
+        for tree in learn_trees(units + [u for us in groups for u in us], effort):
+            before = self.bits
+            self._use_tree(tree, units, groups, head.bits_written)
+            if before < float("inf") and self.bits > 1.03 * before:
+                break  # stronger pruning only gets worse from here
 
-    if dim.num_toc_entries() == 1:
-        for gw in group_writers:  # (empty: everything fitted in the global stream)
-            lf.append(gw)
-        sections = [lf.getvalue()]
-    else:
-        sections = [lf.getvalue()]
-        sections += [b""] * dim.num_dc_groups   # LfGroups: nothing at shift >= 3
-        sections += [b""]                       # HfGlobal: VarDCT only
-        sections += [gw.getvalue() for gw in group_writers]
-    write_toc(bw, [len(s) for s in sections])
-    out = bytearray(bw.getvalue())
-    for s in sections:
-        out += s
-    return bytes(out)
+    def _use_tree(self, tree, units, groups, header_bits: int) -> None:
+        """Code everything with ``tree``; keep the result if it is the smallest."""
+        old = dict(self.__dict__)
+        tokens = np.array(tree_tokens(tree.flat), dtype=np.int64)
+        self.tree_syms = tokens[:, 0], tokens[:, 1]
+        self.tree_enc = EntropyEncoder(NUM_TREE_CONTEXTS, [self.tree_syms])
+
+        def stream(us):
+            parts = [tree.symbols(u) for u in us] or [(np.zeros(0, np.int64),) * 2]
+            return tuple(np.concatenate(p) for p in zip(*parts))
+
+        self.global_syms = stream(units)
+        self.group_syms = [stream(us) for us in groups]
+        self.data_enc = EntropyEncoder(tree.num_leaves, [self.global_syms] + self.group_syms)
+        self.bits = self.tree_enc.bits + self.data_enc.bits + header_bits
+        if old["bits"] <= self.bits:
+            self.__dict__.update(old)
+
+    def write(self, head: BitWriter) -> bytes:
+        """``head`` + TOC + sections."""
+        dim = self.dim
+        lf = BitWriter()
+        lf.write_bool(True)        # LF dequantisation: all default (unused by modular)
+        lf.write_bool(True)        # a global MA tree follows
+        self.tree_enc.write_header(lf)
+        self.tree_enc.write_symbols(lf, *self.tree_syms)
+        self.data_enc.write_header(lf)
+        _write_group_header(lf, self.transforms)
+        self.data_enc.write_symbols(lf, *self.global_syms)
+        group_writers = []
+        for ctx, val in self.group_syms:
+            gw = BitWriter()
+            if len(ctx):
+                _write_group_header(gw, [])
+                self.data_enc.write_symbols(gw, ctx, val)
+            group_writers.append(gw)
+        if dim.num_toc_entries() == 1:
+            for gw in group_writers:  # (empty: everything fitted in the global stream)
+                lf.append(gw)
+            sections = [lf.getvalue()]
+        else:
+            sections = [lf.getvalue()]
+            sections += [b""] * dim.num_dc_groups   # LfGroups: nothing at shift >= 3
+            sections += [b""]                       # HfGlobal: VarDCT only
+            sections += [gw.getvalue() for gw in group_writers]
+        write_toc(head, [len(s) for s in sections])
+        return head.getvalue() + b"".join(sections)
 
 
 def _write_group_header(bw: BitWriter, transforms) -> None:
