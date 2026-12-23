@@ -14,35 +14,60 @@ import os
 import sys
 import time
 
-from . import decode, encode, JxlError
+from . import decode, JxlError
 from .bitstream import BitReader
 from .container import extract_codestream
 from .headers import MAHI_SIGNATURE, ImageMetadata, read_size_header
-from .imageio import read_image, write_image
+from .imageio import read_image_bytes, write_image
+from .libjxl import JPEG_SIGNATURE, libjxl_size, pack_jpeg, unpack_jpeg
 
 
 def _cmd_encode(args) -> int:
+    from .encoder import encode_with_info  # needs numpy, which decoding does not
     output = args.output or os.path.splitext(args.input)[0] + ".mahi"
     jxl = output.lower().endswith(".jxl")
     if not jxl and not output.lower().endswith(".mahi"):
         raise ValueError("the output name must end in .mahi (or .jxl for standard JPEG XL)")
-    img = read_image(args.input)
+    source = open(args.input, "rb").read()
     t = time.time()
-    data = encode(img, effort=args.effort,
-                  palette={"auto": None, "on": True, "off": False}[args.palette],
-                  shapes=False if args.no_shapes else None, jxl=jxl)
+    img = read_image_bytes(source)
+    is_jpeg = source[:3] == b"\xff\xd8\xff"
+    packed = pack_jpeg(source) if is_jpeg and not jxl and not args.pixels else None
+    if packed is not None and not _pixels_may_win(img, len(packed)):
+        data, how = packed, "repacked JPEG"
+    else:
+        data, how = encode_with_info(
+            img, effort=args.effort, palette={"auto": None, "on": True, "off": False}[args.palette],
+            shapes=False if args.no_shapes else None, jxl=jxl, libjxl=False if args.no_libjxl else None)
+        how = {"mahi": "own encoder", "libjxl": "libjxl fallback"}[how]
+        if packed is not None and len(packed) <= len(data):
+            data, how = packed, "repacked JPEG"
     with open(output, "wb") as f:
         f.write(data)
-    raw = img.width * img.height * img.num_channels * ((img.bits_per_sample + 7) // 8)
     print(f"{output}: {img.width}x{img.height}, {img.num_channels} channel(s), {img.bits_per_sample}-bit: "
-          f"{len(data)} bytes ({8 * len(data) / (img.width * img.height):.3f} bpp, "
-          f"{raw / max(1, len(data)):.2f}x) in {time.time() - t:.1f}s")
+          f"{len(source)} -> {len(data)} bytes ({how}) in {time.time() - t:.1f}s")
+    if is_jpeg and len(data) > len(source):
+        print("note: this is larger than the JPEG. JPEG drops detail to get small; a lossless copy cannot")
     return 0
+
+
+def _pixels_may_win(img, packed_size: int) -> bool:
+    """Is coding the JPEG's pixels worth trying? Judged by a quick libjxl run."""
+    probe = libjxl_size(img)
+    return probe is None or probe < 1.5 * packed_size
 
 
 def _cmd_decode(args) -> int:
     t = time.time()
-    img = decode(open(args.input, "rb").read())
+    data = open(args.input, "rb").read()
+    if args.output.lower().endswith((".jpg", ".jpeg")):
+        if data[:2] != JPEG_SIGNATURE:
+            raise ValueError("only a .mahi made from a JPEG can be decoded to .jpg; use .png")
+        with open(args.output, "wb") as f:
+            f.write(unpack_jpeg(data))
+        print(f"restored the original JPEG in {time.time() - t:.1f}s")
+        return 0
+    img = decode(data)
     if len(img.frames) > 1:
         # Write each animation frame to its own file: out.png -> out-000.png, ...
         stem, dot, ext = args.output.rpartition(".")
@@ -57,6 +82,11 @@ def _cmd_decode(args) -> int:
 
 def _cmd_info(args) -> int:
     data = open(args.input, "rb").read()
+    if data[:2] == JPEG_SIGNATURE:
+        img = decode(data)
+        print(f"mahi holding a repacked JPEG, {len(data)} bytes (original: {len(unpack_jpeg(data))})")
+        print(f"size: {img.width}x{img.height}, {img.num_channels} channel(s)")
+        return 0
     cs = extract_codestream(data)
     br = BitReader(cs, 2)
     w, h = read_size_header(br)
@@ -79,6 +109,8 @@ def _cmd_info(args) -> int:
         layer = decode(data).shape_layer
         print(f"shapes: {len(layer.shapes) if layer else 0}"
               + (f" on background {layer.background}" if layer else ""))
+        if layer and layer.stamps:
+            print(f"stamps: {len(layer.stamps.sizes)} pictures used {len(layer.stamps.places)} times")
         for s in layer.shapes if layer else []:
             print(f"  {s}")
     return 0
@@ -87,13 +119,16 @@ def _cmd_info(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="mahi", description="Lossless image coding: JPEG XL plus shapes")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    e = sub.add_parser("encode", help="PNG/PGM/PPM -> .mahi")
+    e = sub.add_parser("encode", help="PNG, JPEG, PNM and other images -> .mahi")
     e.add_argument("input")
     e.add_argument("output", nargs="?", help="default: the input name with .mahi")
     e.add_argument("--effort", type=int, default=2, choices=[1, 2, 3])
     e.add_argument("--palette", default="auto", choices=["auto", "on", "off"])
+    e.add_argument("--no-libjxl", action="store_true", help="never fall back to libjxl's encoder")
+    e.add_argument("--pixels", action="store_true",
+                   help="JPEG input: store the decoded pixels instead of repacking the JPEG")
     e.add_argument("--no-shapes", action="store_true", help="skip shape fitting (faster)")
-    d = sub.add_parser("decode", help=".mahi or .jxl -> PNG/PGM/PPM")
+    d = sub.add_parser("decode", help=".mahi or .jxl -> PNG/PGM/PPM (or the original JPEG)")
     d.add_argument("input")
     d.add_argument("output")
     i = sub.add_parser("info", help="print header information")

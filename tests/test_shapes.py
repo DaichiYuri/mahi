@@ -101,7 +101,7 @@ def test_repeated_size_is_cheaper():
 # ------------------------------------------------------------ whole files
 def test_scene_uses_shapes_and_shrinks():
     img = _image(SCENE)
-    plain, data = mahi.encode(img, shapes=False), mahi.encode(img)
+    plain, data = mahi.encode(img, shapes=False, libjxl=False), mahi.encode(img, libjxl=False)
     assert data[:2] == b"\xff\x4d" and len(data) < 0.7 * len(plain)
     out = mahi.decode(data)
     assert out.planes == img.planes
@@ -132,7 +132,8 @@ def test_forced_shapes_are_lossless(kind):
     data = mahi.encode(img, shapes=True)
     out = mahi.decode(data)
     assert out.planes == img.planes and out.shape_layer is not None
-    assert len(mahi.encode(img)) <= len(mahi.encode(img, shapes=False))
+    own = [len(mahi.encode(img, libjxl=False, shapes=s)) for s in (None, False)]
+    assert own[0] <= own[1]
 
 
 def test_shapes_are_rejected_in_plain_jxl():
@@ -145,7 +146,8 @@ def test_shapes_are_rejected_in_plain_jxl():
 
 def test_file_without_shapes_is_jxl_with_another_signature():
     img = _image(SCENE)
-    assert mahi.encode(img, shapes=False)[2:] == mahi.encode(img, jxl=True)[2:]
+    assert (mahi.encode(img, shapes=False, libjxl=False)[2:]
+            == mahi.encode(img, jxl=True, libjxl=False)[2:])
 
 
 def test_damaged_files_never_crash_the_decoder():

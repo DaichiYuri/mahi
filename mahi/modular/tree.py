@@ -196,8 +196,8 @@ def tree_tokens(tree: list[Node]) -> list[tuple[int, int]]:
 def bfs_order(root) -> list[Node]:
     """Turn a nested encoder tree into the flat BFS layout the decoder uses.
 
-    ``root`` is either ``("leaf", predictor)`` or
-    ``("split", prop, splitval, left, right)``. Leaf contexts are assigned
+    ``root`` is either ``("leaf", predictor, ...)`` or
+    ``("split", prop, splitval, left, right, ...)``. Leaf contexts are assigned
     in BFS order, matching :func:`decode_tree`.
     """
     flat: list[Node] = []
@@ -211,7 +211,7 @@ def bfs_order(root) -> list[Node]:
             flat.append(Node(-1, predictor=item[1], ctx=leaf_id))
             leaf_id += 1
         else:
-            _, prop, splitval, left, right = item
+            _, prop, splitval, left, right = item[:5]
             flat.append(Node(prop, splitval))
             queue.append(left)
             queue.append(right)

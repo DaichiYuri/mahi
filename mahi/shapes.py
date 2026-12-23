@@ -1,4 +1,4 @@
-"""The shape layer: filled shapes painted under the residual channel.
+"""The shape layer: filled shapes and stamps painted under the residual channel.
 
 This is what .mahi adds to JPEG XL. A shape layer is a background value plus a
 list of shapes, painted in order (later shapes cover earlier ones). The
@@ -16,13 +16,16 @@ from __future__ import annotations
 from math import isqrt
 
 from .bitstream import BitReader, BitWriter, JxlError
-from .fields import Bits, BitsOffset, read_u32, write_u32
+from .entropy import SymbolReader, decode_histograms
+from .fields import Bits, BitsOffset, pack_signed, read_u32, unpack_signed, write_u32
 
 RECT, CIRCLE, ELLIPSE, POLYGON = range(4)
 NAMES = ("rectangle", "circle", "ellipse", "polygon")
 SUB = 4               # circle and ellipse units per pixel
 ANGLE_BITS = 6        # ellipse angle in steps of 180/64 degrees
 MAX_VERTICES = 34     # 3 + a 5-bit count
+MAX_STAMP = 64        # largest stamp width and height
+HAS_STAMPS = 16       # flag in the coord_bits field, whose value stays below 16
 _COUNT_DIST = (Bits(4), BitsOffset(6, 16), BitsOffset(12, 80), BitsOffset(16, 4176))
 
 # round(4096 * cos(pi * k / 64)) for k = 0..32; the rest follows by symmetry.
@@ -130,14 +133,120 @@ def _polygon_spans(p, height):
 _SPANS = (_rect_spans, _circle_spans, _ellipse_spans, _polygon_spans)
 
 
+# ------------------------------------------------------------------ stamps
+class Stamps:
+    """Small pictures that occur several times: letters, icons, tiles.
+
+    ``sizes`` lists each stamp's (w, h), ``places`` its uses as (stamp, x, y).
+    The pictures are stacked in one ``sheet``, coded as a meta channel ahead of
+    the palette. Sheet values are pixel value + 1, and 0 is transparent.
+    """
+
+    # Entropy contexts. Position is relative to the previous stamp: the bottom
+    # edges line up in a row of text, and x continues after the previous stamp.
+    WIDTH, HEIGHT, STAMP, DY, DX_SAME_ROW, DX_NEW_ROW = range(6)
+
+    def __init__(self, sizes, places, sheet=None):
+        self.sizes = sizes
+        self.places = places
+        self.sheet = sheet
+
+    @property
+    def sheet_size(self) -> tuple[int, int]:
+        return max(w for w, _ in self.sizes), sum(h for _, h in self.sizes)
+
+    def _runs(self):
+        """Per stamp, its opaque pixels as (dy, x_start, values)."""
+        out, top = [], 0
+        for w, h in self.sizes:
+            runs = []
+            for y in range(h):
+                row, x = self.sheet[top + y], 0
+                while x < w:
+                    if row[x] <= 0:
+                        x += 1
+                        continue
+                    a = x
+                    while x < w and row[x] > 0:
+                        x += 1
+                    runs.append((y, a, [v - 1 for v in row[a:x]]))
+            out.append(runs)
+            top += h
+        return out
+
+    def paint(self, rows: list[list[int]]) -> None:
+        height, width = len(rows), len(rows[0])
+        runs = self._runs()
+        for g, x, y in self.places:
+            w, h = self.sizes[g]
+            if x < 0 or y < 0 or x + w > width or y + h > height:
+                raise JxlError("stamp outside the image")
+            for dy, a, values in runs[g]:
+                rows[y + dy][x + a:x + a + len(values)] = values
+
+    def _symbols(self):
+        for w, h in self.sizes:
+            yield self.WIDTH, w - 1
+            yield self.HEIGHT, h - 1
+        end = bottom = 0
+        for g, x, y in self.places:
+            w, h = self.sizes[g]
+            dy = y + h - bottom
+            yield self.STAMP, g
+            yield self.DY, pack_signed(dy)
+            yield (self.DX_NEW_ROW if dy > 8 else self.DX_SAME_ROW), pack_signed(x - end)
+            end, bottom = x + w, y + h
+
+    def write(self, bw: BitWriter) -> None:
+        import numpy as np
+        from .entropy_encode import EntropyEncoder
+        write_u32(bw, len(self.sizes), *_COUNT_DIST)
+        write_u32(bw, len(self.places), *_COUNT_DIST)
+        ctx, val = (np.array(c, dtype=np.int64) for c in zip(*self._symbols()))
+        enc = EntropyEncoder(6, [(ctx, val)])
+        enc.write_header(bw)
+        enc.write_symbols(bw, ctx, val)
+
+    @staticmethod
+    def read(br: BitReader) -> "Stamps":
+        num_stamps, num_places = read_u32(br, *_COUNT_DIST), read_u32(br, *_COUNT_DIST)
+        if not num_stamps:
+            raise JxlError("empty stamp sheet")
+        reader = SymbolReader(decode_histograms(br, 6), br)
+        sizes, places = [], []
+        S = Stamps
+        for _ in range(num_stamps):
+            w, h = reader.read(S.WIDTH) + 1, reader.read(S.HEIGHT) + 1
+            if max(w, h) > MAX_STAMP:
+                raise JxlError("stamp too large")
+            sizes.append((w, h))
+        end = bottom = 0
+        for i in range(num_places):
+            g = reader.read(S.STAMP)
+            if g >= num_stamps:
+                raise JxlError("invalid stamp index")
+            dy = unpack_signed(reader.read(S.DY))
+            end += unpack_signed(reader.read(S.DX_NEW_ROW if dy > 8 else S.DX_SAME_ROW))
+            bottom += dy
+            places.append((g, end, bottom - sizes[g][1]))
+            end += sizes[g][0]
+            if not i & 255:
+                br.check_bounds("stamps")
+        br.check_bounds("stamps")
+        if not reader.check_final_state():
+            raise JxlError("ANS final state mismatch in stamps")
+        return Stamps(sizes, places)
+
+
 # ------------------------------------------------------------------ the layer
 class ShapeLayer:
     """Background value plus shapes, and how they are stored.
 
     Bit layout (after the transform id):
 
-        value_bits:5  coord_bits:5  background:value_bits  count:U32
+        value_bits:5  coord_bits:4  has_stamps:1  background:value_bits  count:U32
         per shape: kind:2  value:value_bits  geometry
+        then the stamps, which are painted on top of all shapes
 
     Geometry is raw fixed-width fields. Positions in an image are close to
     uniformly distributed, so entropy coding them would gain less than its
@@ -145,7 +254,9 @@ class ShapeLayer:
     so a shape may reuse the size of the previous shape of its kind for 1 bit.
     """
 
-    def __init__(self, background: int, shapes: list[Shape], value_bits: int, coord_bits: int):
+    def __init__(self, background: int, shapes: list[Shape], value_bits: int, coord_bits: int,
+                 stamps: Stamps | None = None):
+        self.stamps = stamps
         self.background = background
         self.shapes = shapes
         self.value_bits = value_bits
@@ -158,6 +269,8 @@ class ShapeLayer:
             v = s.value
             for y, a, b in s.spans(width, height):
                 rows[y][a:b] = [v] * (b - a)
+        if self.stamps:
+            self.stamps.paint(rows)
         return rows
 
     def add_to(self, rows: list[list[int]], sign: int = 1) -> None:
@@ -169,21 +282,26 @@ class ShapeLayer:
     # -------------------------------------------------------------- bitstream
     def write(self, bw: BitWriter) -> None:
         bw.write(5, self.value_bits)
-        bw.write(5, self.coord_bits)
+        bw.write(5, self.coord_bits | (HAS_STAMPS if self.stamps else 0))
         bw.write(self.value_bits, self.background)
         write_u32(bw, len(self.shapes), *_COUNT_DIST)
         last_size: dict[int, tuple] = {}
         for s in self.shapes:
             write_shape(bw, s, self.value_bits, self.coord_bits, last_size)
+        if self.stamps:
+            self.stamps.write(bw)
 
     @staticmethod
     def read(br: BitReader) -> "ShapeLayer":
         vb, cb = br.read(5), br.read(5)
+        has_stamps, cb = cb & HAS_STAMPS, cb & (HAS_STAMPS - 1)
         layer = ShapeLayer(br.read(vb), [], vb, cb)
         last_size: dict[int, tuple] = {}
         for _ in range(read_u32(br, *_COUNT_DIST)):
             layer.shapes.append(_read_shape(br, vb, cb, last_size))
             br.check_bounds("shape list")
+        if has_stamps:
+            layer.stamps = Stamps.read(br)
         return layer
 
 

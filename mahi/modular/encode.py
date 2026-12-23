@@ -1,340 +1,427 @@
-"""Modular encoding: MA-tree learning and residual generation.
+"""Modular encoding: features, MA-tree learning and residual symbols.
 
-The encoder-side counterpart of :mod:`mahi.modular.decode`. libjxl's real
-tree learner (enc_ma.cc) is big and heavily tuned; this one keeps the same
-idea in a small form:
+The encoder-side counterpart of :mod:`mahi.modular.decode`, written with numpy.
+Lossless coding means the encoder already knows every neighbour the decoder
+will see, so properties and predictions are computed for whole channels at once.
+Only the weighted predictor depends on its own past errors; it runs along
+diagonals ``x + 2y``, on which all pixels are independent.
 
-1. Collect a sample of pixels. For each one record a few properties and
-   the residual every candidate predictor would leave.
-2. Grow a tree greedily. At each node choose the predictor whose
-   residuals cost the fewest bits, then try splitting on each candidate
-   property at a few quantile thresholds. Keep the split if it saves
-   enough bits to pay for the extra node and histogram.
-3. Encode every pixel: walk the tree to a leaf, predict, and emit
-   ``pack_signed(value - prediction)`` under the leaf's context.
-
-The cost of a set of residuals is estimated from the hybrid-uint tokens
-they produce: their entropy plus the raw extra bits.
+Tree learning is greedy like libjxl's (enc_ma.cc): at each node take the split
+that saves most bits, letting each side choose its own predictor, until no split
+pays for itself. How much a split must save to be more than overfitting depends on
+the image, so the tree is pruned at several strengths and the best is kept.
+Leaves are contexts. There can be hundreds, because
+:mod:`mahi.entropy_encode` later merges contexts with similar statistics.
 """
 
 from __future__ import annotations
 
-import math
-from array import array
+import numpy as np
 
-from ..entropy import HybridUintConfig
-from ..fields import pack_signed
-from .image import Channel
-from .predict import (WeightedHeader, WeightedPredictor, neighbors, predict_one,
-                      ZERO, LEFT, TOP, AVERAGE0, SELECT, GRADIENT, WEIGHTED, TOP_RIGHT)
+from ..entropy_encode import DEFAULT_CONFIG, tokenize
+from .predict import (WeightedHeader, _DIVLOOKUP, ZERO, LEFT, TOP, SELECT, GRADIENT, WEIGHTED,
+                      AVERAGE4, NUM_NONREF_PROPERTIES)
 from .tree import Node, bfs_order
 
-# Per-effort settings: candidate predictors, candidate split properties,
-# maximum tree depth below the per-channel split, and sample budget.
+# Per effort: candidate predictors, properties, pixels to learn from, tree depth.
+_ALL_PROPS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 EFFORT_SETTINGS = {
-    1: dict(predictors=[GRADIENT], props=[], depth=0, samples=0),
-    2: dict(predictors=[GRADIENT, SELECT, LEFT, TOP, AVERAGE0, ZERO], props=[4, 5, 10, 11, 12],
-            depth=3, samples=24000),
-    3: dict(predictors=[GRADIENT, WEIGHTED, SELECT, LEFT, TOP, AVERAGE0, TOP_RIGHT, ZERO],
-            props=[15, 4, 5, 9, 10, 11, 12, 13, 14], depth=5, samples=60000),
+    1: dict(predictors=[GRADIENT], props=[4, 5, 9, 10, 11, 12], samples=40_000, depth=6, refs=0),
+    2: dict(predictors=[GRADIENT, WEIGHTED], props=_ALL_PROPS, samples=150_000, depth=24, refs=1),
+    3: dict(predictors=[GRADIENT, WEIGHTED, SELECT, LEFT, TOP, AVERAGE4, ZERO], props=_ALL_PROPS,
+            samples=600_000, depth=32, refs=2),
 }
+SPLIT_COST_BITS = 24.0   # a tree node and its context-map entry
+PRUNE_BITS = (24.0, 45.0, 80.0, 130.0)  # bits a split must save, tried in turn
+BUCKETS = 48             # split thresholds tried per property
 
-_UINT_CONFIG = HybridUintConfig(4, 1, 0)
-SPLIT_COST_BITS = 60.0  # rough price of a node plus one more histogram
+
+class EncChannel:
+    """A channel as an array, with the shifts that go with it."""
+
+    __slots__ = ("a", "hshift", "vshift", "_features")
+
+    def __init__(self, a: np.ndarray, hshift: int = 0, vshift: int = 0):
+        self.a = np.asarray(a, dtype=np.int64)
+        self.hshift, self.vshift = hshift, vshift
+        self._features = None
+
+    @property
+    def w(self) -> int:
+        return self.a.shape[1]
+
+    @property
+    def h(self) -> int:
+        return self.a.shape[0]
+
+    def same_shape(self, o: "EncChannel") -> bool:
+        return self.a.shape == o.a.shape and (self.hshift, self.vshift) == (o.hshift, o.vshift)
+
+    def features(self) -> "Features":
+        if self._features is None:
+            self._features = Features(self.a)
+        return self._features
 
 
 class Unit:
     """One channel inside one modular stream: what the decoder sees.
 
-    ``channels`` is the stream's channel list (needed because properties
-    are computed per stream), ``ci`` the channel index inside it and
-    ``stream_id`` property 1.
+    ``kind`` is (is_group_stream, channel index); units of one kind share a
+    subtree.
     """
 
     __slots__ = ("channels", "ci", "stream_id", "kind")
 
-    def __init__(self, channels: list[Channel], ci: int, stream_id: int, kind: tuple):
-        self.channels = channels
-        self.ci = ci
-        self.stream_id = stream_id
-        self.kind = kind  # (is_group_stream, ci): units sharing a subtree
+    def __init__(self, channels: list[EncChannel], ci: int, stream_id: int, kind: tuple):
+        self.channels, self.ci, self.stream_id, self.kind = channels, ci, stream_id, kind
+
+    @property
+    def is_meta(self) -> bool:
+        return self.channels[self.ci].hshift < 0
 
 
 # ---------------------------------------------------------------- features
-def _pixel_props(W, N, NW, NE, WW, NN, prev9, wp_err):
-    """Properties 0..15 as used by the decoder (index 8 needs props[9] of x-1)."""
-    return {
-        4: abs(N), 5: abs(W), 6: N, 7: W, 8: W - prev9, 9: W + N - NW, 10: W - NW,
-        11: NW - N, 12: N - NE, 13: N - NN, 14: W - WW, 15: wp_err,
-    }
+def neighbor_planes(a: np.ndarray):
+    """W, N, NW, NE, WW, NN, NEE of every pixel (see predict.neighbors)."""
+    W = np.empty_like(a)
+    W[:, 1:] = a[:, :-1]
+    W[1:, 0] = a[:-1, 0]
+    W[0, 0] = 0
+    N = W.copy()
+    N[1:] = a[:-1]
+    NW = W.copy()
+    NW[1:, 1:] = a[:-1, :-1]
+    NE = N.copy()
+    NE[1:, :-1] = a[:-1, 1:]
+    NEE = NE.copy()
+    NEE[1:, :-2] = a[:-1, 2:]
+    NN = N.copy()
+    NN[2:] = a[:-2]
+    WW = W.copy()
+    WW[:, 2:] = a[:, :-2]
+    return W, N, NW, NE, WW, NN, NEE
 
 
-def _token_bits(value: int) -> tuple[int, int]:
-    token, nbits, _ = _UINT_CONFIG.encode(value)
-    return token, nbits
+def gradient_plane(W, N, NW):
+    return np.clip(W + N - NW, np.minimum(W, N), np.maximum(W, N))
 
 
-def collect_samples(unit: Unit, predictors: list[int], props: list[int], budget: int,
-                    wp_header: WeightedHeader):
-    """Sample pixels of ``unit``: returns (prop_rows, token_rows, bit_rows).
+def weighted_planes(a, W, N, NW, NE, NN):
+    """Prediction and max-error property of the weighted predictor (default header).
 
-    ``prop_rows[j][i]`` is the j-th candidate property of sample i;
-    ``token_rows[k][i]`` / ``bit_rows[k][i]`` describe the residual that
-    predictor k would leave.
+    Same arithmetic as predict.WeightedPredictor. There, the error of pixel W
+    is added onto the row above; here that is written out as explicit terms.
     """
+    hdr = WeightedHeader()
+    div = np.array(_DIVLOOKUP, dtype=np.int64)
+    h, w = a.shape
+    # Padded storage: one row above, two columns left, one right.
+    stride = w + 3
+    E = np.zeros((4, (h + 1) * stride), dtype=np.int64)
+    err = np.zeros((h + 1) * stride, dtype=np.int64)
+    pred_out = np.zeros(h * w, dtype=np.int64)
+    prop_out = np.zeros(h * w, dtype=np.int64)
+    flat = [(p << 3).ravel() for p in (a, W, N, NW, NE, NN)]
+    hw = np.array(hdr.w, dtype=np.int64)[:, None]
+    for t in range(w + 2 * (h - 1)):
+        y = np.arange(max(0, (t - w + 2) // 2), min(h - 1, t // 2) + 1)
+        x = t - 2 * y
+        at = y * w + x
+        pos = (y + 1) * stride + x + 2
+        up = pos - stride
+        val, vW, vN, vNW, vNE, vNN = (f[at] for f in flat)
+        first, last = x == 0, x == w - 1
+        eN = E[:, up] + E[:, pos - 1]
+        e = (eN + np.where(last, eN, E[:, up + 1])
+             + np.where(first, eN, E[:, up - 1] + E[:, pos - 2]))
+        shift = np.maximum(np.frexp((e + 1).astype(np.float64))[1] - 6, 0)
+        weights = 4 + ((hw * div[e >> shift]) >> shift)
+        teW, teN = err[pos - 1], err[up]
+        teNW = np.where(first, teN, err[up - 1])
+        teNE = np.where(last, teN, err[up + 1])
+        p = teW
+        for q in (teN, teNW, teNE):
+            p = np.where(np.abs(q) > np.abs(p), q, p)
+        s = teN + teW
+        sub = np.stack((vW + vNE - vN,
+                        vN - (((s + teNE) * hdr.p1C) >> 5),
+                        vW - (((s + teNW) * hdr.p2C) >> 5),
+                        vN - ((teNW * hdr.p3Ca + teN * hdr.p3Cb + teNE * hdr.p3Cc
+                               + (vNN - vN) * hdr.p3Cd + (vNW - vW) * hdr.p3Ce) >> 5)))
+        weights >>= np.frexp(weights.sum(0).astype(np.float64))[1] - 5
+        wsum = weights.sum(0)
+        pred = (((wsum >> 1) - 1 + (sub * weights).sum(0)) * div[wsum - 1]) >> 24
+        clamp = ((teN ^ teW) | (teN ^ teNW)) <= 0
+        lo = np.minimum(np.minimum(vW, vNE), vN)
+        hi = np.maximum(np.maximum(vW, vNE), vN)
+        pred = np.where(clamp, np.clip(pred, lo, hi), pred)
+        pred_out[at] = (pred + 3) >> 3
+        prop_out[at] = p
+        err[pos] = pred - val
+        E[:, pos] = (np.abs(sub - val) + 3) >> 3
+    return pred_out.reshape(h, w), prop_out.reshape(h, w)
+
+
+class Features:
+    """Lazily computed properties and predictions of one channel."""
+
+    def __init__(self, a: np.ndarray):
+        self.a = a
+        self.n = neighbor_planes(a)
+        self._cache: dict = {}
+
+    def _get(self, key, make):
+        if key not in self._cache:
+            self._cache[key] = make()
+        return self._cache[key]
+
+    def _wp(self):
+        W, N, NW, NE, _, NN, _ = self.n
+        return self._get("wp", lambda: weighted_planes(self.a, W, N, NW, NE, NN))
+
+    def prediction(self, p: int) -> np.ndarray:
+        W, N, NW, NE, WW, NN, NEE = self.n
+        if p == GRADIENT:
+            return self._get("grad", lambda: gradient_plane(W, N, NW))
+        if p == WEIGHTED:
+            return self._wp()[0]
+        if p == ZERO:
+            return np.zeros_like(W)
+        if p == LEFT:
+            return W
+        if p == TOP:
+            return N
+        if p == SELECT:
+            return np.where(np.abs(N - NW) < np.abs(W - NW), W, N)
+        if p == AVERAGE4:
+            s = 6 * N - 2 * NN + 7 * W + WW + NEE + 3 * NE + 8
+            return np.where(s >= 0, s >> 4, -(-s >> 4))
+        raise ValueError(p)
+
+    def residual(self, p: int) -> np.ndarray:
+        """Packed (non-negative) residual under predictor ``p``."""
+        def make():
+            r = (self.a - self.prediction(p)).ravel()
+            return np.where(r >= 0, 2 * r, -2 * r - 1)
+        return self._get(("res", p), make)
+
+    def prop(self, p: int) -> np.ndarray:
+        W, N, NW, NE, WW, NN, _ = self.n
+        if p == 2:
+            return np.broadcast_to(np.arange(self.a.shape[0])[:, None], self.a.shape)
+        if p == 3:
+            return np.broadcast_to(np.arange(self.a.shape[1]), self.a.shape)
+        if p == 8:
+            g = W + N - NW
+            prev = np.zeros_like(g)
+            prev[:, 1:] = g[:, :-1]
+            return W - prev
+        if p == 15:
+            return self._wp()[1]
+        return {4: lambda: np.abs(N), 5: lambda: np.abs(W), 6: lambda: N, 7: lambda: W,
+                9: lambda: W + N - NW, 10: lambda: W - NW, 11: lambda: NW - N, 12: lambda: N - NE,
+                13: lambda: N - NN, 14: lambda: W - WW}[p]()
+
+    def as_reference(self) -> list[np.ndarray]:
+        """The four properties a later channel may read from this one."""
+        def make():
+            a = self.a
+            left = np.zeros_like(a)
+            left[:, 1:] = a[:, :-1]
+            top, corner = left.copy(), left.copy()
+            top[1:] = a[:-1]
+            corner[1:, 1:] = a[:-1, :-1]
+            d = a - gradient_plane(left, top, corner)
+            return [np.abs(a), a, np.abs(d), d]
+        return self._get("ref", make)
+
+
+def unit_prop(unit: Unit, p: int) -> np.ndarray:
+    """Property ``p`` (>= 2) of every pixel of ``unit``, flattened."""
     ch = unit.channels[unit.ci]
-    w, h = ch.w, ch.h
-    rows = ch.rows
-    need_wp = WEIGHTED in predictors or 15 in props
-    # Keep about `budget` pixels: every row_stride-th row, col_stride-th column.
-    step = max(1, (w * h) // max(1, budget))
-    row_stride = max(1, math.isqrt(step))
-    col_stride = max(1, step // row_stride)
-    prop_rows = [array("q") for _ in props]
-    tok_rows = [array("H") for _ in predictors]
-    bit_rows = [array("B") for _ in predictors]
-    wp = WeightedPredictor(wp_header, w) if need_wp else None
-    for y in range(h):
-        sampled_row = (y % row_stride) == 0
-        if not sampled_row and not need_wp:
-            continue
-        row = rows[y]
-        prev = rows[y - 1] if y else None
-        prev2 = rows[y - 2] if y > 1 else None
-        prev9 = 0
-        for x in range(w):
-            W, N, NW, NE, WW, NN, NEE = neighbors(row, prev, prev2, x, y, w)
-            wp_pred = wp_err = 0
-            if wp is not None:
-                wp_pred, wp_err = wp.predict(x, y, N, W, NE, NW, NN)
-            if sampled_row and (x % col_stride) == 0:
-                pv = _pixel_props(W, N, NW, NE, WW, NN, prev9, wp_err)
-                for j, p in enumerate(props):
-                    prop_rows[j].append(pv[p])
-                v = row[x]
-                for k, pr in enumerate(predictors):
-                    t, nb = _token_bits(pack_signed(v - predict_one(pr, W, N, NN, NW, NE, WW, NEE, wp_pred)))
-                    tok_rows[k].append(t)
-                    bit_rows[k].append(nb)
-            prev9 = W + N - NW
-            if wp is not None:
-                wp.update(row[x], x, y)
-    return prop_rows, tok_rows, bit_rows
+    if p < NUM_NONREF_PROPERTIES:
+        return ch.features().prop(p).ravel()
+    which, part = divmod(p - NUM_NONREF_PROPERTIES, 4)
+    refs = [c for c in unit.channels[:unit.ci][::-1] if c.same_shape(ch)]
+    if which >= len(refs):
+        return np.zeros(ch.a.size, dtype=np.int64)
+    return refs[which].features().as_reference()[part].ravel()
 
 
 # ---------------------------------------------------------------- tree learning
-class _Costs:
-    """Fast entropy cost of token histograms: n*log2(n) - sum c*log2(c)."""
-
-    def __init__(self, n_max: int):
-        self.nlogn = [0.0] + [i * math.log2(i) for i in range(1, n_max + 2)]
-
-    def cost(self, hist: list[int], n: int, extra_bits: int) -> float:
-        nl = self.nlogn
-        s = nl[n]
-        for c in hist:
-            if c:
-                s -= nl[c]
-        # A small charge per distinct token approximates the code description.
-        return s + extra_bits + 4.0 * sum(1 for c in hist if c)
+def _edges(v: np.ndarray) -> np.ndarray:
+    """Up to BUCKETS thresholds: quantiles of the pixels and of the distinct values."""
+    u = np.unique(v)
+    if len(u) > BUCKETS:
+        s = np.sort(v)
+        half = BUCKETS // 2
+        u = np.unique(np.concatenate((s[np.linspace(0, len(s) - 1, half + 2).astype(int)[1:-1]],
+                                      u[np.linspace(0, len(u) - 1, half + 2).astype(int)[1:-1]])))
+    return u[:-1] if u[-1] == v.max() else u
 
 
-def _subset_cost(costs: _Costs, idx, tok_rows, bit_rows) -> tuple[float, int]:
-    """Best (cost, predictor index) for the samples ``idx``."""
-    best = (float("inf"), 0)
-    n = len(idx)
-    for k in range(len(tok_rows)):
-        toks, bits = tok_rows[k], bit_rows[k]
-        hist = [0] * 128
-        eb = 0
-        for i in idx:
-            hist[toks[i]] += 1
-            eb += bits[i]
-        c = costs.cost(hist, n, eb)
-        if c < best[0]:
-            best = (c, k)
-    return best
+class _Learner:
+    def __init__(self, codes, edges, props, tokens, extra, predictors, scale, depth):
+        self.codes, self.edges, self.props = codes, edges, props
+        self.predictors, self.scale, self.depth = predictors, scale, depth
+        self.K, self.T = len(predictors), int(max(t.max() for t in tokens)) + 1
+        self.sym = [t.astype(np.int64) + k * self.T for k, t in enumerate(tokens)]
+        self.extra = [e.astype(np.float64) for e in extra]
+        n = np.arange(len(tokens[0]) + 1, dtype=np.float64)
+        n[0] = 1
+        self.xlogx = n * np.log2(n)
+        self.xlogx[0] = 0
 
-
-def learn_subtree(idx, prop_rows, tok_rows, bit_rows, props, predictors, depth, costs: _Costs):
-    """Greedily grow the tree for samples ``idx``; returns a nested tree.
-
-    Nested format: ``("leaf", predictor)`` or
-    ``("split", prop, splitval, left_subtree, right_subtree)`` where the
-    left subtree holds samples with ``property > splitval``.
-    """
-    leaf_cost, k = _subset_cost(costs, idx, tok_rows, bit_rows)
-    leaf = ("leaf", predictors[k])
-    if depth == 0 or len(idx) < 200 or not props:
-        return leaf
-    best = None
-    K = len(tok_rows)
-    n = len(idx)
-    for j, prop in enumerate(props):
-        vals = prop_rows[j]
-        order = sorted(idx, key=vals.__getitem__)
-        # Candidate thresholds: up to 16 quantiles of distinct values.
-        cands = set()
-        for q in range(1, 17):
-            pos = (n * q) // 17
-            cands.add(vals[order[pos]])
-        cands = sorted(cands)
-        if len(cands) < 2 and vals[order[0]] == vals[order[-1]]:
-            continue
-        # Sweep: samples with value <= t go right, the rest left.
-        right_hist = [[0] * 128 for _ in range(K)]
-        right_bits = [0] * K
-        total_hist = [[0] * 128 for _ in range(K)]
-        total_bits = [0] * K
-        for k2 in range(K):
-            th, tb = total_hist[k2], tok_rows[k2]
-            bb = bit_rows[k2]
-            s = 0
-            for i in idx:
-                th[tb[i]] += 1
-                s += bb[i]
-            total_bits[k2] = s
-        pos = 0
-        for t in cands:
-            while pos < n and vals[order[pos]] <= t:
-                i = order[pos]
-                for k2 in range(K):
-                    right_hist[k2][tok_rows[k2][i]] += 1
-                    right_bits[k2] += bit_rows[k2][i]
-                pos += 1
-            if pos == 0 or pos == n:
+    def grow(self, idx: np.ndarray, depth: int = 0):
+        n, K, T = len(idx), self.K, self.T
+        sym = np.concatenate([s[idx] for s in self.sym])
+        extra = np.concatenate([e[idx] for e in self.extra])
+        total = np.bincount(sym, minlength=K * T).reshape(K, T)
+        eb = np.array([extra[k * n:(k + 1) * n].sum() for k in range(K)])
+        cost = self.xlogx[n] - self.xlogx[total].sum(1) + eb
+        k = int(cost.argmin())
+        leaf = ("leaf", self.predictors[k], float(cost[k]) * self.scale)
+        if depth >= self.depth or cost[k] * self.scale <= SPLIT_COST_BITS:
+            return leaf
+        best = (cost[k] - SPLIT_COST_BITS / self.scale, None)
+        which = np.repeat(np.arange(K), n)
+        for j, code in enumerate(self.codes):
+            c = code[idx].astype(np.int64)
+            lo, hi = int(c.min()), int(c.max())
+            if lo == hi:
                 continue
-            cr = min(costs.cost(right_hist[k2], pos, right_bits[k2]) for k2 in range(K))
-            cl = min(costs.cost([a - b for a, b in zip(total_hist[k2], right_hist[k2])], n - pos,
-                                total_bits[k2] - right_bits[k2]) for k2 in range(K))
-            total = cr + cl + SPLIT_COST_BITS
-            if best is None or total < best[0]:
-                best = (total, j, t, pos, order)
-    if best is None or best[0] >= leaf_cost:
-        return leaf
-    _, j, t, pos, order = best
-    right_idx = order[:pos]
-    left_idx = order[pos:]
-    left = learn_subtree(left_idx, prop_rows, tok_rows, bit_rows, props, predictors, depth - 1, costs)
-    right = learn_subtree(right_idx, prop_rows, tok_rows, bit_rows, props, predictors, depth - 1, costs)
-    if left == right == leaf:
-        return leaf
-    return ("split", props[j], t, left, right)
+            c = np.tile(c - lo, K)
+            q = hi - lo + 1
+            hist = np.bincount(c * (K * T) + sym, minlength=q * K * T).reshape(q, K, T)
+            low = hist.cumsum(0)[:-1]                       # property <= threshold
+            ebl = np.bincount(c * K + which, extra, minlength=q * K).reshape(q, K).cumsum(0)[:-1]
+            nl = low[:, 0, :].sum(1)
+            cl = self.xlogx[nl][:, None] - self.xlogx[low].sum(2) + ebl
+            ch = self.xlogx[n - nl][:, None] - self.xlogx[total - low].sum(2) + eb - ebl
+            both = cl.min(1) + ch.min(1)
+            t = int(both.argmin())
+            if both[t] < best[0]:
+                best = (both[t], (j, lo + t))
+        if best[1] is None:
+            return leaf
+        j, t = best[1]
+        high = self.codes[j][idx] > t
+        return ("split", self.props[j], int(self.edges[j][t]),
+                self.grow(idx[high], depth + 1), self.grow(idx[~high], depth + 1), leaf)
 
 
-def build_tree(units: list[Unit], effort: int, wp_header: WeightedHeader):
-    """Learn one subtree per channel kind and join them with static splits.
+def prune(t, penalty: float):
+    """(tree, cost) with every split removed that saves less than ``penalty`` bits."""
+    if t[0] == "leaf":
+        return t, t[2]
+    left, cl = prune(t[3], penalty)
+    right, cr = prune(t[4], penalty)
+    leaf = t[5]
+    if leaf[2] <= cl + cr + penalty:
+        return leaf, leaf[2]
+    return (*t[:3], left, right, leaf), cl + cr + penalty
 
-    Returns ``(flat_tree, subtrees)``; ``subtrees`` maps each kind to its
-    nested subtree (used again when encoding pixels).
-    """
-    settings = EFFORT_SETTINGS[effort]
+
+def learn_subtree(units: list[Unit], settings: dict):
+    if units[0].is_meta:  # palettes and glyph sheets are small
+        settings = dict(settings, predictors=[ZERO, LEFT, TOP, GRADIENT], refs=0,
+                        props=[p for p in settings["props"] if p != 15])
+    predictors = settings["predictors"]
+    total = sum(u.channels[u.ci].a.size for u in units)
+    step = max(1, -(-total // settings["samples"]))
+    picks = [np.arange(0, u.channels[u.ci].a.size, step) for u in units]
+    if step > 1:  # one random pixel per step, so no column is favoured
+        rng = np.random.default_rng(0)
+        picks = [np.minimum(p + rng.integers(0, step, len(p)), u.channels[u.ci].a.size - 1)
+                 for p, u in zip(picks, units)]
+    tokens, extra = [], []
+    for p in predictors:
+        v = np.concatenate([u.channels[u.ci].features().residual(p)[s] for u, s in zip(units, picks)])
+        tok, nbits, _ = tokenize(v, DEFAULT_CONFIG)
+        tokens.append(tok)
+        extra.append(nbits)
+    n = len(tokens[0])
+    if n == 0:
+        return ("leaf", GRADIENT, 0.0)
+    num_refs = min(settings["refs"], units[0].ci)
+    props = settings["props"] + list(range(NUM_NONREF_PROPERTIES, NUM_NONREF_PROPERTIES + 4 * num_refs))
+    codes, edges, kept = [], [], []
+    for p in props:
+        v = np.concatenate([unit_prop(u, p)[s] for u, s in zip(units, picks)])
+        e = _edges(v)
+        if len(e):
+            kept.append(p)
+            edges.append(e)
+            codes.append(np.searchsorted(e, v, side="left").astype(np.uint8))
+    learner = _Learner(codes, edges, kept, tokens, extra, predictors, total / n, settings["depth"])
+    return learner.grow(np.arange(n))
+
+
+def learn_trees(units: list[Unit], effort: int) -> list["LearnedTree"]:
+    """The learned tree at each pruning strength (duplicates left out)."""
     by_kind: dict[tuple, list[Unit]] = {}
     for u in units:
         by_kind.setdefault(u.kind, []).append(u)
-    subtrees = {}
-    for kind, us in by_kind.items():
-        meta_like = us[0].channels[us[0].ci].hshift < 0  # palette etc.: keep it simple
-        if settings["depth"] == 0 or settings["samples"] == 0:
-            subtrees[kind] = ("leaf", settings["predictors"][0] if not meta_like else ZERO)
-            continue
-        predictors = settings["predictors"]
-        props = settings["props"]
-        if meta_like:
-            props = []
-        budget = max(1000, settings["samples"] // len(us))
-        merged = None
-        for u in us:
-            pr, tr, br = collect_samples(u, predictors, props, budget, wp_header)
-            if merged is None:
-                merged = (pr, tr, br)
+    full = {k: learn_subtree(us, EFFORT_SETTINGS[effort]) for k, us in by_kind.items()}
+    trees: list[LearnedTree] = []
+    for penalty in PRUNE_BITS if effort > 1 else PRUNE_BITS[1:2]:
+        t = LearnedTree({k: prune(sub, penalty)[0] for k, sub in full.items()})
+        if not trees or t.num_leaves != trees[-1].num_leaves:
+            trees.append(t)
+    return trees
+
+
+class LearnedTree:
+    """One subtree per channel kind, joined by static splits."""
+
+    def __init__(self, subtrees: dict):
+        self.subtrees = subtrees
+        self.flat: list[Node] = bfs_order(self._join())
+        self.num_leaves = sum(n.prop < 0 for n in self.flat)
+
+    def _join(self):
+        def channel_splits(kinds):
+            if len(kinds) == 1:
+                return self.subtrees[kinds[0]]
+            mid = len(kinds) // 2
+            return ("split", 0, kinds[mid - 1][1], channel_splits(kinds[mid:]), channel_splits(kinds[:mid]))
+
+        glob = sorted(k for k in self.subtrees if not k[0])
+        group = sorted(k for k in self.subtrees if k[0])
+        if glob and group:
+            return ("split", 1, 0, channel_splits(group), channel_splits(glob))
+        return channel_splits(glob or group)
+
+    def symbols(self, unit: Unit) -> tuple[np.ndarray, np.ndarray]:
+        """(contexts, packed residuals) of ``unit`` in coding order."""
+        ch = unit.channels[unit.ci]
+        ctx = np.zeros(ch.a.size, dtype=np.int64)
+        val = np.zeros(ch.a.size, dtype=np.int64)
+        static = (unit.ci, unit.stream_id)
+        cache: dict[int, np.ndarray] = {}
+        stack = [(0, np.arange(ch.a.size))]
+        while stack:
+            i, idx = stack.pop()
+            n = self.flat[i]
+            if n.prop < 0:
+                ctx[idx] = n.ctx
+                val[idx] = ch.features().residual(n.predictor)[idx]
+            elif n.prop < 2:
+                stack.append((n.lchild if static[n.prop] > n.splitval else n.rchild, idx))
             else:
-                for a, b in zip(merged[0], pr):
-                    a.extend(b)
-                for a, b in zip(merged[1], tr):
-                    a.extend(b)
-                for a, b in zip(merged[2], br):
-                    a.extend(b)
-        pr, tr, br = merged
-        n = len(tr[0])
-        if n == 0:
-            subtrees[kind] = ("leaf", GRADIENT)
-            continue
-        costs = _Costs(n)
-        subtrees[kind] = learn_subtree(list(range(n)), pr, tr, br, props, predictors,
-                                       settings["depth"], costs)
-
-    # Static part: split on stream id (global vs group streams), then channel.
-    def channel_splits(kinds):
-        kinds = sorted(kinds, key=lambda k: k[1])
-        if len(kinds) == 1:
-            return subtrees[kinds[0]]
-        mid = len(kinds) // 2
-        return ("split", 0, kinds[mid - 1][1], channel_splits(kinds[mid:]), channel_splits(kinds[:mid]))
-
-    global_kinds = [k for k in subtrees if not k[0]]
-    group_kinds = [k for k in subtrees if k[0]]
-    if global_kinds and group_kinds:
-        root = ("split", 1, 0, channel_splits(group_kinds), channel_splits(global_kinds))
-    else:
-        root = channel_splits(global_kinds or group_kinds)
-    return bfs_order(root)
+                if n.prop not in cache:
+                    cache[n.prop] = unit_prop(unit, n.prop)
+                high = cache[n.prop][idx] > n.splitval
+                stack.append((n.lchild, idx[high]))
+                stack.append((n.rchild, idx[~high]))
+        return ctx, val
 
 
-# ---------------------------------------------------------------- encoding
-def _flatten_for_unit(tree: list[Node], unit: Unit):
-    """Tree specialised for this unit: static properties resolved."""
-    from .tree import filter_tree
-    return filter_tree(tree, unit.ci, unit.stream_id)
-
-
-def encode_unit(unit: Unit, tree: list[Node], wp_header: WeightedHeader,
-                ctxs: array, values: array) -> None:
-    """Append (context, packed residual) for every pixel of ``unit``.
-
-    Mirrors the decoder's general path exactly, so the decoder walks to the
-    same leaf and computes the same prediction.
-    """
-    nodes, num_props, uses_wp = _flatten_for_unit(tree, unit)
-    ch = unit.channels[unit.ci]
-    w, h, rows = ch.w, ch.h, ch.rows
-    wp = WeightedPredictor(wp_header, w) if uses_wp else None
-    single = len(nodes) == 1
-    props = [0] * max(num_props, 16)
-    props[0], props[1] = unit.ci, unit.stream_id
-    for y in range(h):
-        row = rows[y]
-        prev = rows[y - 1] if y else None
-        prev2 = rows[y - 2] if y > 1 else None
-        props[2] = y
-        props[9] = 0
-        for x in range(w):
-            W, N, NW, NE, WW, NN, NEE = neighbors(row, prev, prev2, x, y, w)
-            wp_pred = 0
-            if wp is not None:
-                wp_pred, props[15] = wp.predict(x, y, N, W, NE, NW, NN)
-            if single:
-                n = nodes[0]
-            else:
-                props[3] = x
-                props[4] = abs(N)
-                props[5] = abs(W)
-                props[6] = N
-                props[7] = W
-                props[8] = W - props[9]
-                props[9] = W + N - NW
-                props[10] = W - NW
-                props[11] = NW - N
-                props[12] = N - NE
-                props[13] = N - NN
-                props[14] = W - WW
-                n = nodes[0]
-                while n[0] >= 0:
-                    n = nodes[n[2]] if props[n[0]] > n[1] else nodes[n[3]]
-            _, ctx, pred, offset, mul = n
-            v = row[x]
-            residual = v - offset - predict_one(pred, W, N, NN, NW, NE, WW, NEE, wp_pred)
-            ctxs.append(ctx)
-            values.append(pack_signed(residual))
-            if wp is not None:
-                wp.update(v, x, y)
+def gradient_bits(a: np.ndarray) -> float:
+    """Quick size estimate of a channel: entropy of its gradient residuals."""
+    W, N, NW = neighbor_planes(a)[:3]
+    r = (a - gradient_plane(W, N, NW)).ravel()
+    tok, nbits, _ = tokenize(np.where(r >= 0, 2 * r, -2 * r - 1), DEFAULT_CONFIG)
+    c = np.bincount(tok).astype(np.float64)
+    c = c[c > 0]
+    return float(len(r) * np.log2(len(r)) - (c * np.log2(c)).sum() + nbits.sum())

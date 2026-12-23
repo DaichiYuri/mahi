@@ -1,25 +1,19 @@
 """Entropy encoding with prefix (Huffman) codes or ANS, whichever is smaller.
 
 The writing counterpart of :mod:`mahi.entropy` (lib/jxl/enc_ans.cc,
-enc_huffman.cc, enc_context_map.cc). The ANS half is in
+enc_huffman.cc, enc_context_map.cc, enc_cluster.cc). The ANS half is in
 :mod:`mahi.ans_encode`.
 
-Usage::
-
-    enc = EntropyEncoder(num_contexts)
-    enc.add(ctx, value) ...         # collect all symbols of the stream(s)
-    enc.write_header(bw)            # histograms etc.
-    enc.write_symbols(bw, tokens)   # the symbols themselves
-
-Building the codes needs every symbol up front, so a caller that shares
-one set of histograms between several sections (as modular groups do)
-collects all symbols first, writes the header once, then writes each
-section's symbols into its own section.
+Building the codes needs every symbol up front, so a caller that shares one set
+of histograms between sections (as modular groups do) passes all streams first,
+writes the header once, then writes each stream into its own section.
 """
 
 from __future__ import annotations
 
 import heapq
+
+import numpy as np
 
 from .ans_encode import AnsHistogram, write_ans_symbols
 from .bitstream import BitWriter
@@ -231,98 +225,185 @@ class PrefixCode:
         return seq
 
 
+# ---------------------------------------------------------------- hybrid uints
+DEFAULT_CONFIG = HybridUintConfig(4, 1, 0)
+_CONFIGS = [DEFAULT_CONFIG] + [HybridUintConfig(*c) for c in (
+    (4, 2, 0), (4, 1, 2), (4, 2, 1), (3, 1, 0), (3, 0, 1), (2, 0, 1), (0, 0, 0), (5, 0, 0), (6, 0, 0), (8, 0, 0))]
+
+
+def tokenize(v: np.ndarray, cfg: HybridUintConfig):
+    """Vectorised HybridUintConfig.encode: (tokens, nbits, bits)."""
+    v = np.asarray(v, dtype=np.int64)
+    msb, lsb = cfg.msb_in_token, cfg.lsb_in_token
+    big = v >= cfg.split_token
+    x = np.where(big, v, max(1, cfg.split_token))
+    n = np.frexp(x.astype(np.float64))[1].astype(np.int64) - 1
+    m = x - (np.int64(1) << n)
+    nbits = n - msb - lsb
+    token = (cfg.split_token + ((n - cfg.split_exponent) << (msb + lsb))
+             + ((m >> (n - msb)) << lsb) + (m & ((1 << lsb) - 1)))
+    bits = (x >> lsb) & ((np.int64(1) << nbits) - 1)
+    return np.where(big, token, v), np.where(big, nbits, 0), np.where(big, bits, 0)
+
+
+# ---------------------------------------------------------------- clustering
+def _xlogx(a: np.ndarray) -> np.ndarray:
+    return a * np.log2(np.maximum(a, 1))
+
+
+def _entropy(h: np.ndarray) -> np.ndarray:
+    """Total bits to code histograms ``h`` (last axis: symbols)."""
+    return _xlogx(h.sum(-1)) - _xlogx(h).sum(-1)
+
+
+def _description(h: np.ndarray) -> np.ndarray:
+    """Rough size of the stored histogram."""
+    return 12 + 6.5 * np.count_nonzero(h, axis=-1)
+
+
+def cluster_contexts(hists: np.ndarray, limit: int = 128) -> np.ndarray:
+    """Group similar histograms (rows); returns the cluster of each row.
+
+    Like libjxl's enc_cluster.cc: pick seeds that are far from the clusters so
+    far, assign every context to its nearest, then merge clusters while that
+    makes the total (data + descriptions) smaller.
+    """
+    H = hists.astype(np.float64)
+    own = _entropy(H)
+    sizes = H.sum(1)
+    seeds = [int(sizes.argmax())]
+    dist = _entropy(H + H[seeds[0]]) - own - own[seeds[0]]
+    assign = np.zeros(len(H), dtype=np.int64)
+    while len(seeds) < min(limit, len(H)):
+        far = int(dist.argmax())
+        if dist[far] < 24:
+            break
+        d = _entropy(H + H[far]) - own - own[far]
+        closer = d < dist
+        closer[far] = True
+        assign[closer] = len(seeds)
+        dist = np.where(closer, d, dist)
+        dist[far] = 0
+        seeds.append(far)
+    C = np.zeros((len(seeds), H.shape[1]))
+    np.add.at(C, assign, H)
+    # Pairwise merging.
+    cost = _entropy(C) + _description(C)
+    k = len(C)
+    gain = np.full((k, k), -np.inf)
+    alive = np.ones(k, dtype=bool)
+
+    def refresh(i):
+        merged = C + C[i]
+        g = cost + cost[i] - _entropy(merged) - _description(merged)
+        g[~alive] = -np.inf
+        g[i] = -np.inf
+        gain[i], gain[:, i] = g, g
+
+    for i in range(k):
+        refresh(i)
+    while k > 1:
+        i, j = divmod(int(gain.argmax()), k)
+        if gain[i, j] <= 0:
+            break
+        C[i] += C[j]
+        cost[i] = _entropy(C[i]) + _description(C[i])
+        alive[j] = False
+        gain[j], gain[:, j] = -np.inf, -np.inf
+        assign[assign == j] = i
+        refresh(i)
+    # One reassignment pass against the final clusters' code lengths.
+    ids = np.unique(assign)
+    total = C[ids].sum(1, keepdims=True)
+    lengths = -np.log2(np.maximum(C[ids], 1e-4) / np.maximum(total, 1))
+    assign = (H @ lengths.T).argmin(1)
+    # Dense ids in order of first use.
+    _, first, inverse = np.unique(assign, return_index=True, return_inverse=True)
+    rank = np.empty(len(first), dtype=np.int64)
+    rank[np.argsort(first)] = np.arange(len(first))
+    return rank[inverse]
+
+
+# ---------------------------------------------------------------- the encoder
 class EntropyEncoder:
-    """Collects (context, value) symbols and writes an entropy-coded stream.
+    """Turns (contexts, values) arrays into one entropy-coded stream.
 
-    ``num_streams`` is how many separate symbol streams will share the
-    histograms: each ANS stream costs 32 bits for its state, which decides
-    between ANS and prefix codes for short data.
-
-    No context clustering is done beyond merging empty contexts, and LZ77
-    is not used.
+    ``streams`` lists every symbol stream that shares the histograms. Contexts
+    are clustered, each cluster gets its best hybrid-uint split, and prefix
+    codes or ANS are chosen by total size. ``bits`` is the resulting size,
+    known before anything is written.
     """
 
-    def __init__(self, num_contexts: int, config: HybridUintConfig | None = None,
-                 num_streams: int = 1):
+    def __init__(self, num_contexts: int, streams):
         self.num_contexts = num_contexts
-        self.num_streams = num_streams
-        self.use_ans = False
-        self.config = config or HybridUintConfig(4, 1, 0)
-        self.counts = [dict() for _ in range(num_contexts)]
-        self.codes: list[PrefixCode] = []
-        self.cmap: list[int] = []
+        ctx = np.concatenate([s[0] for s in streams]).astype(np.int64)
+        val = np.concatenate([s[1] for s in streams]).astype(np.int64)
+        tok = tokenize(val, DEFAULT_CONFIG)[0]
+        width = int(tok.max(initial=0)) + 1
+        hists = np.bincount(ctx * width + tok, minlength=num_contexts * width).reshape(num_contexts, width)
+        self.cmap = cluster_contexts(hists)
+        cluster = self.cmap[ctx]
+        order = np.argsort(cluster, kind="stable")
+        bounds = np.cumsum(np.bincount(cluster, minlength=self.cmap.max() + 1))
+        values = np.split(val[order], bounds[:-1])
+        num_streams = sum(len(s[0]) > 0 for s in streams)
+        plans = [self._plan(values, ans) for ans in (True, False)]
+        costs = [plans[0][0] + 32 * num_streams, plans[1][0]]
+        self.use_ans = costs[0] < costs[1]
+        _, self.configs, self.codes = plans[0 if self.use_ans else 1]
+        self.log_alpha_size = PREFIX_MAX_BITS
+        if self.use_ans:
+            size = max(len(h.freqs) for h in self.codes)
+            self.log_alpha_size = max([5, ceil_log2(size)] + [c.split_exponent for c in self.configs])
+        head = BitWriter()
+        self.write_header(head)
+        self.bits = head.bits_written + min(costs) - sum(c.header_bits for c in self.codes)
 
-    def add(self, ctx: int, value: int) -> None:
-        token = self.config.encode(value)[0]
-        c = self.counts[ctx]
-        c[token] = c.get(token, 0) + 1
-
-    def add_all(self, symbols) -> None:
-        for ctx, value in symbols:
-            self.add(ctx, value)
-
-    def _build(self) -> None:
-        # Contexts that were never used share cluster 0 with the first context.
-        # (Cluster ids must be dense: 0..k-1 all used.)
-        self.cmap = [0] * self.num_contexts
-        clusters = []
-        for ctx in range(self.num_contexts):
-            if self.counts[ctx] or ctx == 0:
-                self.cmap[ctx] = len(clusters)
-                clusters.append(self.counts[ctx])
-            else:
-                self.cmap[ctx] = 0
-        if len(clusters) > 256:
-            raise ValueError("too many entropy contexts")
-        self.codes = []
-        all_counts = []
-        for hist in clusters:
-            size = max(hist) + 1 if hist else 1
-            counts = [0] * size
-            for t, c in hist.items():
-                counts[t] = c
-            self.codes.append(PrefixCode(counts))
-            all_counts.append(counts)
-        self._choose_coder(all_counts)
-
-    def _choose_coder(self, all_counts: list[list[int]]) -> None:
-        size = max(len(c) for c in all_counts)
-        if size > 256:  # beyond the largest ANS alphabet
-            return
-        prefix_bits = 0
-        for code, counts in zip(self.codes, all_counts):
-            bw = BitWriter()
-            _write_var_len_uint16(bw, code.alphabet_size - 1)
-            code.write(bw)
-            prefix_bits += bw.bits_written + sum(c * code.lengths[t] for t, c in enumerate(counts) if c)
-        hists = [AnsHistogram(c) for c in all_counts]
-        ans_bits = 2 + 32 * self.num_streams + sum(h.cost for h in hists)
-        if ans_bits < prefix_bits:
-            self.use_ans = True
-            self.log_alpha_size = max(5, ceil_log2(size))
-            for h in hists:
-                h.build_encode_table(self.log_alpha_size)
-            self.hists = hists
+    @staticmethod
+    def _plan(values: list[np.ndarray], ans: bool):
+        """Best config and code per cluster: (total bits, configs, codes)."""
+        total, configs, codes = 0.0, [], []
+        for v in values:
+            best = None
+            u, count = np.unique(v, return_counts=True)
+            for cfg in _CONFIGS:
+                tok, nbits, _ = tokenize(u, cfg)
+                if ans and len(tok) and tok.max() > 255:
+                    continue
+                counts = np.bincount(tok, count).astype(np.int64) if len(u) else np.zeros(1, np.int64)
+                extra = float((nbits * count).sum())
+                rough = float(_entropy(counts.astype(np.float64)) + _description(counts)) + extra
+                if best is None or rough < best[0]:
+                    best = (rough, extra, cfg, counts.tolist())
+            _, extra, cfg, counts = best
+            code = AnsHistogram(counts) if ans else PrefixCode(counts)
+            if not ans:
+                bw = BitWriter()
+                _write_var_len_uint16(bw, code.alphabet_size - 1)
+                code.write(bw)
+                code.header_bits = bw.bits_written
+                code.cost = code.header_bits + sum(c * code.lengths[t] for t, c in enumerate(counts) if c)
+            total += code.cost + extra
+            configs.append(cfg)
+            codes.append(code)
+        return total, configs, codes
 
     def write_header(self, bw: BitWriter) -> None:
         """Write what the decoder's ``decode_histograms`` reads."""
-        self._build()
         bw.write_bool(False)  # LZ77 disabled
         if self.num_contexts > 1:
-            write_context_map(bw, self.cmap)
+            write_context_map(bw, self.cmap.tolist())
         bw.write_bool(not self.use_ans)
-        log_alpha = PREFIX_MAX_BITS
+        log_alpha = self.log_alpha_size
         if self.use_ans:
-            log_alpha = self.log_alpha_size
             bw.write(2, log_alpha - 5)
-        cfg = self.config
-        for _ in self.codes:  # one HybridUintConfig per cluster
+        for cfg in self.configs:
             bw.write(ceil_log2(log_alpha + 1), cfg.split_exponent)
             if cfg.split_exponent != log_alpha:
                 bw.write(ceil_log2(cfg.split_exponent + 1), cfg.msb_in_token)
                 bw.write(ceil_log2(cfg.split_exponent - cfg.msb_in_token + 1), cfg.lsb_in_token)
         if self.use_ans:
-            for h in self.hists:
+            for h in self.codes:
                 bw.append(h.header)
             return
         for code in self.codes:
@@ -330,37 +411,50 @@ class EntropyEncoder:
         for code in self.codes:
             code.write(bw)
 
-    def write_symbols(self, bw: BitWriter, symbols) -> None:
-        """Write (context, value) pairs (header must have been written)."""
-        cfg_encode = self.config.encode
-        cmap = self.cmap
+    def write_symbols(self, bw: BitWriter, ctx: np.ndarray, val: np.ndarray) -> None:
+        cluster = self.cmap[ctx]
+        tok, nbits, bits = (np.zeros(len(val), dtype=np.int64) for _ in range(3))
+        for c, cfg in enumerate(self.configs):
+            at = np.flatnonzero(cluster == c)
+            tok[at], nbits[at], bits[at] = tokenize(val[at], cfg)
+        rows = zip(cluster.tolist(), tok.tolist(), nbits.tolist(), bits.tolist())
         if self.use_ans:
-            hists = self.hists
-            write_ans_symbols(bw, [(hists[cmap[ctx]], *cfg_encode(value)) for ctx, value in symbols])
+            for h in self.codes:
+                h.build_encode_table(self.log_alpha_size)
+            write_ans_symbols(bw, self.codes, list(rows))
             return
-        codes = self.codes
-        for ctx, value in symbols:
-            token, nbits, bits = cfg_encode(value)
-            code = codes[cmap[ctx]]
-            bw.write(code.lengths[token], code.codes[token])
-            bw.write(nbits, bits)
+        for c, t, n, b in rows:
+            code = self.codes[c]
+            bw.write(code.lengths[t], code.codes[t])
+            bw.write(n, b)
 
 
 def write_context_map(bw: BitWriter, cmap: list[int]) -> None:
-    """Write a context map (DecodeContextMap): 'simple' if it fits in 3 bits
-    per entry, otherwise entropy coded with its own one-context stream."""
-    num_clusters = max(cmap) + 1
-    if num_clusters <= 8:
-        bits = ceil_log2(num_clusters)
-        bw.write_bool(True)  # simple
-        bw.write(2, bits)
+    """Write a context map (DecodeContextMap): fixed-width entries, or entropy
+    coded with or without move-to-front, whichever is smallest."""
+    options = []
+    bits = ceil_log2(max(cmap) + 1)
+    if bits <= 3:
+        simple = BitWriter()
+        simple.write_bool(True)
+        simple.write(2, bits)
         for c in cmap:
-            bw.write(bits, c)
-        return
-    bw.write_bool(False)  # not simple
-    bw.write_bool(False)  # no move-to-front
-    enc = EntropyEncoder(1, HybridUintConfig(4, 1, 0))
-    syms = [(0, c) for c in cmap]
-    enc.add_all(syms)
-    enc.write_header(bw)
-    enc.write_symbols(bw, syms)
+            simple.write(bits, c)
+        options.append(simple)
+    if len(cmap) > 4:
+        recent = list(range(256))
+        moved = []
+        for c in cmap:
+            i = recent.index(c)
+            moved.append(i)
+            recent.insert(0, recent.pop(i))
+        for mtf, values in ((False, cmap), (True, moved)):
+            coded = BitWriter()
+            coded.write_bool(False)
+            coded.write_bool(mtf)
+            stream = (np.zeros(len(cmap), dtype=np.int64), np.array(values))
+            enc = EntropyEncoder(1, [stream])
+            enc.write_header(coded)
+            enc.write_symbols(coded, *stream)
+            options.append(coded)
+    bw.append(min(options, key=lambda o: o.bits_written))

@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mahi"
 version = "0.1.0"
-description = "Lossless image compression: JPEG XL (Modular) plus a layer of fitted shapes"
+description = "Lossless image compression: JPEG XL (Modular) plus fitted shapes and repeated stamps"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "BSD-3-Clause" }
-dependencies = ["numpy", "scipy", "scikit-image"]
+dependencies = ["numpy", "scipy", "scikit-image", "pillow", "imagecodecs"]
 
 [project.optional-dependencies]
-test = ["pytest", "pytest-xdist", "imagecodecs", "pillow"]
+test = ["pytest", "pytest-xdist"]
 
 [project.scripts]
 mahi = "mahi.__main__:main"

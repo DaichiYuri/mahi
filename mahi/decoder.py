@@ -74,6 +74,9 @@ def decode(data: bytes, apply_orientation: bool = True) -> JxlImage:
     ``image.frames``. Like libjxl, the EXIF-style orientation stored in the
     header is applied unless ``apply_orientation`` is False.
     """
+    if data[:2] == b"\xff\x4a":
+        from .libjxl import decode_jpeg_pixels
+        return decode_jpeg_pixels(data)
     cs = extract_codestream(data)
     is_mahi = cs[:2] == MAHI_SIGNATURE
     if not is_mahi and cs[:2] != CODESTREAM_SIGNATURE:

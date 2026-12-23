@@ -1,7 +1,7 @@
 """Modular transforms: RCT, Palette, Squeeze, and the .mahi shape layer.
 
-Ports lib/jxl/modular/transform/{transform,rct,palette,squeeze}.cc and the
-forward versions the encoder needs (enc_rct.cc, enc_palette.cc).
+Ports lib/jxl/modular/transform/{transform,rct,palette,squeeze}.cc. The forward
+versions are in :mod:`mahi.modular.forward`.
 
 Each transform has:
 
@@ -113,6 +113,9 @@ class Transform:
                           self.nb_colors, self.nb_deltas)
         elif self.id == SHAPES:
             shape_channel(image)
+            if self.layer.stamps:
+                image.channels.insert(0, Channel(*self.layer.stamps.sheet_size, -1, -1))
+                image.nb_meta_channels += 1
         else:
             _meta_squeeze(image, self.squeezes)
 
@@ -123,7 +126,11 @@ class Transform:
             inverse_palette(image, self.begin_c, self.nb_colors, self.nb_deltas,
                             self.predictor, wp_header)
         elif self.id == SHAPES:
-            self.layer.add_to(shape_channel(image).rows)
+            target = shape_channel(image)
+            if self.layer.stamps:
+                self.layer.stamps.sheet = image.channels.pop(0).rows
+                image.nb_meta_channels -= 1
+            self.layer.add_to(target.rows)
         else:
             inverse_squeeze(image, self.squeezes)
 
@@ -195,24 +202,6 @@ def inverse_rct(image: ModularImage, begin_c: int, rct_type: int) -> None:
                 o1 = r1[:]
         out[0].rows[y], out[1].rows[y], out[2].rows[y] = o0, o1, o2
     image.channels[m + p0], image.channels[m + p1], image.channels[m + p2] = out
-
-
-def forward_ycocg(image: ModularImage, begin_c: int) -> Transform:
-    """Encoder side: RGB -> YCoCg-R (RCT type 6, no permutation)."""
-    m = begin_c
-    cr, cg, cb = image.channels[m], image.channels[m + 1], image.channels[m + 2]
-    for y in range(cr.h):
-        R, G, B = cr.rows[y], cg.rows[y], cb.rows[y]
-        Yr, Cor, Cgr = [], [], []
-        for r, g, b in zip(R, G, B):
-            co = r - b
-            tmp = b + (co >> 1)
-            cg_ = g - tmp
-            Yr.append(tmp + (cg_ >> 1))
-            Cor.append(co)
-            Cgr.append(cg_)
-        cr.rows[y], cg.rows[y], cb.rows[y] = Yr, Cor, Cgr
-    return Transform(RCT, begin_c=begin_c, rct_type=6)
 
 
 # ===================================================================== Palette
@@ -344,36 +333,6 @@ def inverse_palette(image: ModularImage, begin_c: int, nb_colors: int, nb_deltas
     else:
         image.nb_meta_channels -= 2 - nb
     del image.channels[0]
-
-
-def forward_palette(image: ModularImage, begin_c: int, num_c: int, max_colors: int) -> Transform | None:
-    """Encoder side: replace ``num_c`` channels by a palette if few colours exist.
-
-    Colours are sorted by their sum (a rough luminance) so that similar
-    colours get nearby indices, which predicts better. Returns ``None`` if
-    there are more than ``max_colors`` distinct colours.
-    """
-    chans = image.channels[begin_c:begin_c + num_c]
-    w, h = chans[0].w, chans[0].h
-    colors: dict[tuple, int] = {}
-    for y in range(h):
-        for px in zip(*(c.rows[y] for c in chans)):
-            if px not in colors:
-                colors[px] = 0
-                if len(colors) > max_colors:
-                    return None
-    ordered = sorted(colors, key=lambda px: (sum(px), px))
-    for i, px in enumerate(ordered):
-        colors[px] = i
-    index_rows = [[colors[px] for px in zip(*(c.rows[y] for c in chans))] for y in range(h)]
-    palette = Channel(len(ordered), num_c, -1, -1,
-                      [[px[c] for px in ordered] for c in range(num_c)])
-    index_ch = Channel(w, h, chans[0].hshift, chans[0].vshift, index_rows)
-    image.channels[begin_c:begin_c + num_c] = [index_ch]
-    image.channels.insert(0, palette)
-    image.nb_meta_channels += 1
-    return Transform(PALETTE, begin_c=begin_c, num_c=num_c, nb_colors=len(ordered),
-                     nb_deltas=0, predictor=ZERO)
 
 
 # ===================================================================== Squeeze
