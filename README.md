@@ -204,7 +204,7 @@ palette in paq8px, and its smaller result counts; the time is for that result al
 ## Limits and next steps
 
 * It is slow: up to 169 s to encode and 42 s to decode for these images, the largest of which has
-  262,144 pixels. The other codecs are far faster.
+  262,144 pixels. PNG, WebP and JPEG XL are far faster; paq8px is about as slow.
 * Context mixing handles 8-bit images only, and skips those that would take many minutes.
 * Stamps and hard-edged shapes need a palette (at most 4096 colours).
 * Letters repeat only if they have the same size, font and pixel position.
