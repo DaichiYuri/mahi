@@ -72,6 +72,28 @@ The times in the table further up were measured with eight images at once, so th
 [`results/test2_paq8px.csv`](results/test2_paq8px.csv) and [`results/test2_times.csv`](results/test2_times.csv)
 have every image.
 
+### Faster decoding
+
+The same images at commit `b362b53`, which codes the channels of photos side by side, against
+`6d602b7` in the tables above. Average times per image, with three images running at once. Every
+file was decoded and matched its source exactly.
+
+| Type | Images | Bytes before | Bytes after | Encode before | Encode after | Decode before | Decode after | Decode change |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| App screenshots | 14 | 47,435 | 47,435 | 7.7 s | 7.7 s | 2.8 s | 2.5 s | -11% |
+| Charts | 14 | 47,384 | 47,384 | 4.8 s | 4.5 s | 2.9 s | 2.5 s | -14% |
+| Cutouts | 8 | 426,191 | 426,192 | 70 s | 60 s | 18 s | 9.7 s | -45% |
+| Game screenshots | 16 | 772,344 | 772,346 | 43 s | 36 s | 16 s | 11 s | -31% |
+| Large icons | 10 | 116,101 | 116,101 | 33 s | 30 s | 17 s | 15 s | -12% |
+| Small icons | 16 | 24,327 | 24,326 | 4.7 s | 3.3 s | 2.0 s | 1.7 s | -16% |
+| Photos | 12 | 803,903 | 803,902 | 24 s | 18 s | 12 s | 6.4 s | -44% |
+| Textures | 10 | 335,992 | 335,993 | 23 s | 18 s | 11 s | 6.9 s | -38% |
+| Web pages | 14 | 184,869 | 184,869 | 26 s | 24 s | 9.2 s | 7.2 s | -22% |
+| **All** | 114 | 2,758,546 | 2,758,548 | 24 s | 20 s | 9.2 s | 6.5 s | -29% |
+
+The slowest image to decode takes 36 s instead of 42 s. [`results/test2_times_b362b53.csv`](results/test2_times_b362b53.csv)
+has every image.
+
 ## Earlier results on 112 other test images
 
 Measured once at commit `cb3e105`, after all settings were final. Settings were chosen on 56 other

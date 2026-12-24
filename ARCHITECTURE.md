@@ -389,10 +389,14 @@ idea is from [paq8px](https://github.com/hxim/paq8px). The mixer weights depend 
 and on how the neighbours compare with each other. Files of the version without histograms
 have another method number, and `graphics2.py` reads them.
 
-**Photos** (`photo.py`) are coded one channel at a time. Several predictions, three of them
+**Photos** (`photo.py`) are coded channel by channel. Several predictions, three of them
 by least squares fitted to the nearest pixels, each give a distribution of the next
 value. They are mixed bit by bit as above. Pixels with equal x + 2y do not depend on each
-other, so NumPy handles them together.
+other, so NumPy handles them together. Red also looks at green, and blue at both, but only
+three such diagonals ahead. So each channel follows the one before at a distance of four
+diagonals, and one step codes a diagonal of every channel. That is about twice as fast as
+one channel after the other, as earlier files do (method number 1), and changes nothing
+about the predictions or the size. It needs about 1 GB of memory for a million pixels.
 
 **Choosing.** Images with few colours are coded as graphics first. If that is at least 30%
 smaller than a quick look at the older methods, it is kept. Otherwise the photo coder is

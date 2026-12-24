@@ -20,7 +20,7 @@ from .container import extract_codestream
 from .headers import MAHI_SIGNATURE, MIXED_SIGNATURE, ImageMetadata, read_size_header
 from .imageio import read_image_bytes, write_image
 from .libjxl import JPEG_SIGNATURE, libjxl_size, pack_jpeg, unpack_jpeg
-from .mixing import PHOTO
+from .mixing import PHOTO, PHOTO1
 
 
 def _cmd_encode(args) -> int:
@@ -92,7 +92,7 @@ def _cmd_info(args) -> int:
         return 0
     if data[:2] == MIXED_SIGNATURE:
         img = decode(data)
-        kind = "photos" if data[2] >> 4 == PHOTO else "graphics"
+        kind = "photos" if data[2] >> 4 in (PHOTO1, PHOTO) else "graphics"
         print(f"mahi coded by context mixing for {kind}, {len(data)} bytes")
         print(f"size: {img.width}x{img.height}, {img.num_channels} channel(s)")
         return 0
