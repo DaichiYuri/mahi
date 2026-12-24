@@ -8,7 +8,8 @@ long as encoding.
 A file is::
 
     FF 4E       signature
-    1 byte      high 4 bits: 1 coded by photo.py, 2 by graphics.py (0: an early test);
+    1 byte      high 4 bits: 1 coded by photo.py, 3 by graphics.py (2: by its earlier version,
+                which graphics2.py reads; 0: an early test);
                 then flags: 1 RGB, 2 has alpha, 4 all pixels are grey, 8 alpha is 255 everywhere
     varint x 2  width - 1 and height - 1, 7 bits per byte, lowest first
     ...         the coded pixels, without channels that the flags imply
@@ -35,7 +36,7 @@ MAX_NEW = 0.5          # nor if more of the pixels than this differ from all the
 MAX_SAMPLES = 3_000_000  # try photo.py on at most so many, about three minutes
 MAX_WORK = 4_000_000   # nor with more yes/no questions; this many take about two minutes
 RGB, ALPHA, GREY, OPAQUE = 1, 2, 4, 8
-PHOTO, GRAPHICS = 1, 2
+PHOTO, GRAPHICS2, GRAPHICS = 1, 2, 3
 
 
 @lru_cache(None)
@@ -102,7 +103,7 @@ def read_mixed(data: bytes) -> JxlImage:
     method = flags >> 4
     if method == 0:
         raise JxlError("this .mahi file was made by a test version of mahi; please encode the image again")
-    if method not in (GRAPHICS, PHOTO):
+    if method not in (PHOTO, GRAPHICS2, GRAPHICS):
         raise JxlError("this .mahi file needs a newer version of mahi")
     w, pos = _read_varint(data, 3)
     h, pos = _read_varint(data, pos)
@@ -115,7 +116,10 @@ def read_mixed(data: bytes) -> JxlImage:
         from .photo import decode_planes
         planes = decode_planes(data[pos:-4], w, h, stored)
     else:
-        from .graphics import decode_colors
+        if method == GRAPHICS:
+            from .graphics import decode_colors
+        else:
+            from .graphics2 import decode_colors
         colors = decode_colors(data[pos:-4], w, h, stored)
         planes = [[[v >> 8 * c & 255 for v in colors[y * w:y * w + w]] for y in range(h)] for c in range(stored)]
     alpha = planes[colored:]

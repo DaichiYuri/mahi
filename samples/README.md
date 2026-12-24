@@ -1,6 +1,35 @@
 # Sample images and test results
 
-## Results on 112 test images
+## Results on 114 new test images
+
+Measured once at commit `6d602b7`, which predicts the colour channels of graphics with error
+histograms, and side by side at `5844abd`, just before it. None of these images, nor any related to
+them, were used before. Every `.mahi` file was decoded and matched its source exactly. Sizes are in
+bytes, times are averages per image with eight images running at once. The 14 web images are crops of
+only five pages.
+
+| Type | Images | PNG | WebP | JPEG XL e10 | `.mahi` 5844abd | `.mahi` 6d602b7 | Change | Encode, before / after | Decode, before / after |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| App screenshots | 14 | 179,155 | 68,952 | 81,547 | 48,386 | 47,435 | -2.0% | 10 / 10 s | 3 / 3 s |
+| Charts | 14 | 172,474 | 79,068 | 70,302 | 49,131 | 47,384 | -3.6% | 6 / 6 s | 3 / 4 s |
+| Cutouts | 8 | 853,840 | 537,254 | 474,632 | 426,421 | 426,191 | -0.1% | 132 / 148 s | 32 / 32 s |
+| Game screenshots | 16 | 1,371,738 | 973,862 | 888,509 | 773,867 | 772,344 | -0.2% | 75 / 87 s | 26 / 31 s |
+| Large icons | 10 | 416,034 | 221,958 | 188,224 | 133,640 | 116,101 | -13.1% | 56 / 53 s | 17 / 26 s |
+| Small icons | 16 | 53,084 | 36,572 | 33,034 | 26,663 | 24,327 | -8.8% | 8 / 5 s | 3 / 2 s |
+| Photos | 12 | 1,164,118 | 925,874 | 868,812 | 803,903 | 803,903 | 0.0% | 50 / 43 s | 23 / 22 s |
+| Textures | 10 | 728,220 | 398,762 | 387,648 | 336,478 | 335,992 | -0.1% | 34 / 40 s | 17 / 18 s |
+| Web pages | 14 | 489,364 | 255,310 | 241,708 | 188,827 | 184,869 | -2.1% | 48 / 49 s | 11 / 15 s |
+| **All** | 114 | 5,428,027 | 3,497,612 | 3,234,416 | 2,787,316 | 2,758,546 | -1.0% | 42 / 44 s | 14 / 16 s |
+
+* `.mahi` is smaller than WebP and than JPEG XL (efforts 7, 9 and 10) on all 114 images.
+* Graphics and icons (68 images) are 5.9% smaller than before. Photos do not use the new code.
+* Two very small files grew by one byte each: `chart_02` (120 to 121) and `web_04` (21 to 22).
+* The slowest image took 409 s to encode, the slowest to decode 75 s.
+
+[`results/test2_6d602b7.csv`](results/test2_6d602b7.csv) and
+[`results/test2_5844abd.csv`](results/test2_5844abd.csv) have every image.
+
+## Earlier results on 112 other test images
 
 Measured once at commit `cb3e105`, after all settings were final. Settings were chosen on 56 other
 images. Every `.mahi` file was decoded and matched its source exactly. Sizes are in bytes, times are
