@@ -19,6 +19,7 @@ from .fields import (Val, Bits, BitsOffset, read_u32, write_u32, read_u64, read_
                      read_name, write_name, unpack_signed)
 
 CODESTREAM_SIGNATURE = b"\xff\x0a"
+MIXED_SIGNATURE = b"\xff\x4e"  # .mahi: graphics coded by context mixing (mixing.py)
 MAHI_SIGNATURE = b"\xff\x4d"  # .mahi: a JPEG XL codestream that may hold a shape layer
 
 # Fixed aspect ratios usable by SizeHeader.ratio (1..7).

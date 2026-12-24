@@ -32,10 +32,11 @@ from .decoder import JxlImage
 from .entropy_encode import EntropyEncoder
 from .fields import Val, BitsOffset, write_u32
 from .frame_header import FrameHeader, FrameDimensions, write_toc
-from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, BitDepth, ColorEncoding, ExtraChannelInfo,
+from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, MIXED_SIGNATURE, BitDepth, ColorEncoding, ExtraChannelInfo,
                       ImageMetadata, COLORSPACE_GRAY, EC_ALPHA, write_size_header,
                       write_custom_transform_data)
 from .libjxl import libjxl_encode
+from .mixing import worth_mixing, write_mixed
 from .modular.encode import ALL_PREDICTORS, EncChannel, Unit, copying_trees, learn_trees
 from .modular.forward import best_rct, forward_palette, forward_rct, palette_orders, rct_transform
 from .modular.predict import WEIGHTED, WP_PROPERTY, WeightedHeader
@@ -67,18 +68,19 @@ def encode(image: JxlImage, **options) -> bytes:
 
 
 def encode_with_info(image: JxlImage, libjxl: bool | None = None, **options) -> tuple[bytes, str]:
-    """Like :func:`encode`, but also says who made the file: "mahi" or "libjxl"."""
+    """Like :func:`encode`, but also says who made the file: "mahi", "mixing" or "libjxl"."""
     data = encode_own(image, **options)
+    who = "mixing" if data[:2] == MIXED_SIGNATURE else "mahi"
     if libjxl is None and not options.get("shapes") and options.get("palette") is None:
         other = libjxl_encode(image, options.get("effort", 2), below=len(data))
         if other is not None:
             signature = CODESTREAM_SIGNATURE if options.get("jxl") else MAHI_SIGNATURE
             return signature + other[2:], "libjxl"
-    return data, "mahi"
+    return data, who
 
 
 def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
-               shapes: bool | None = None, jxl: bool = False) -> bytes:
+               shapes: bool | None = None, jxl: bool = False, mixing: bool | None = None) -> bytes:
     """Encode with this package's own encoder only.
 
     ``effort`` 1 learns a small tree for one predictor, 2 a deep tree with the
@@ -88,7 +90,22 @@ def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
     ``shapes`` None keeps the shape layer only if it makes the file smaller,
     False never tries it, and True keeps it even if it is bigger.
     ``jxl`` writes a standard JPEG XL file, which cannot hold shapes.
+    ``mixing`` None also tries context mixing (mixing.py) on graphics and keeps the
+    smaller file, True uses nothing else, and False never does. It is slow to decode.
+    By default it is skipped at effort 1 and when ``palette`` or ``shapes`` is forced.
     """
+    if mixing and (jxl or palette is not None or shapes):
+        raise ValueError("context mixing cannot be combined with jxl, palette or shapes")
+    if mixing:
+        return write_mixed(image)
+    data = _encode_modular(image, effort, palette, shapes, jxl)
+    if mixing is None and effort > 1 and not jxl and palette is None and not shapes and worth_mixing(image):
+        data = write_mixed(image, below=len(data)) or data
+    return data
+
+
+def _encode_modular(image: JxlImage, effort: int, palette: bool | None, shapes: bool | None, jxl: bool) -> bytes:
+    """Encode with JPEG XL's tools and the shape layers."""
     if effort not in (1, 2, 3):
         raise ValueError("effort must be 1, 2 or 3")
     w, h = image.width, image.height

@@ -84,7 +84,7 @@ def _text():
 @pytest.mark.parametrize("make", [_tiles, _text])
 def test_stamps_are_found_and_lossless(make):
     img = _to_image(make())
-    plain, data = mahi.encode(img, shapes=False, libjxl=False), mahi.encode(img, libjxl=False)
+    plain, data = mahi.encode(img, shapes=False, libjxl=False, mixing=False), mahi.encode(img, libjxl=False, mixing=False)
     out = mahi.decode(data)
     assert out.planes == img.planes
     assert out.shape_layer.stamps and len(data) < 0.9 * len(plain)  # plain has LZ77 copies
