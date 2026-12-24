@@ -382,6 +382,13 @@ Every value is turned into yes/no questions. For each one:
 one question covers a whole stretch of the row. Otherwise it asks whether the pixel is one
 of a few likely colours, and codes the channels of a new colour only if it is not.
 
+For those channels, about 20 simple formulas such as left + above - above left predict the
+value. Each has histograms of how far off it was so far, one per amount of local contrast,
+and they give further probabilities for each bit. This matters most for smooth icons. The
+idea is from [paq8px](https://github.com/hxim/paq8px). The mixer weights depend on the bit,
+and on how the neighbours compare with each other. Files of the version without histograms
+have another method number, and `graphics2.py` reads them.
+
 **Photos** (`photo.py`) are coded one channel at a time. Several predictions, three of them
 by least squares fitted to the nearest pixels, each give a distribution of the next
 value. They are mixed bit by bit as above. Pixels with equal x + 2y do not depend on each
@@ -450,6 +457,7 @@ smaller result is kept. Reading a repacked JPEG needs `imagecodecs`.
 | [`mahi/modular/encode.py`](mahi/modular/encode.py), [`tree.py`](mahi/modular/tree.py), [`predict.py`](mahi/modular/predict.py) | MA tree learning, storage and predictors |
 | [`mahi/mixing.py`](mahi/mixing.py) | context mixing: file format, when to try it |
 | [`mahi/graphics.py`](mahi/graphics.py), [`mahi/photo.py`](mahi/photo.py) | context mixing for graphics and for photos |
+| [`mahi/graphics2.py`](mahi/graphics2.py) | reading files of the earlier graphics coder |
 | [`mahi/lz77.py`](mahi/lz77.py) | choosing copies |
 | [`mahi/entropy_encode.py`](mahi/entropy_encode.py), [`ans_encode.py`](mahi/ans_encode.py), [`entropy.py`](mahi/entropy.py) | entropy coding and decoding |
 | [`mahi/libjxl.py`](mahi/libjxl.py) | libjxl fallback and repacked JPEGs |

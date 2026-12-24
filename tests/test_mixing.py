@@ -3,6 +3,7 @@ import math
 import os
 import random
 import sys
+import zlib
 
 import pytest
 
@@ -11,8 +12,8 @@ import mahi  # noqa: E402
 from mahi.__main__ import main  # noqa: E402
 from mahi.encoder import encode_with_info  # noqa: E402
 from mahi.imageio import write_image  # noqa: E402
-from mahi.graphics import decode_colors, encode_colors  # noqa: E402
-from mahi.mixing import GRAPHICS, PHOTO, worth_mixing, write_mixed  # noqa: E402
+from mahi.graphics import _minus, _plus, decode_colors, encode_colors  # noqa: E402
+from mahi.mixing import GRAPHICS, GRAPHICS2, PHOTO, worth_mixing, write_mixed  # noqa: E402
 from mahi.photo import decode_planes, encode_planes  # noqa: E402
 
 
@@ -130,6 +131,37 @@ def test_files_of_the_test_version_are_refused():
         mahi.decode(data[:2] + bytes([data[2] & 15]) + data[3:])
 
 
+@pytest.mark.parametrize("channels,crc", [(1, 3392266296), (2, 2261648865), (3, 4288159385), (4, 2771714223)])
+def test_files_of_the_earlier_graphics_coder(channels, crc):
+    with open(os.path.join(os.path.dirname(__file__), "data", f"graphics2_{channels}.mahi"), "rb") as f:
+        data = f.read()
+    img = mahi.decode(data)
+    assert data[2] >> 4 == GRAPHICS2 and (img.width, img.height, len(img.planes)) == (40, 24, channels)
+    assert zlib.crc32(b"".join(bytes(row) for p in img.planes for row in p)) == crc
+    with pytest.raises(mahi.JxlError):
+        mahi.decode(data[:2] + bytes([data[2] + 16]) + data[3:])  # read by today's coder
+
+
+@pytest.mark.parametrize("channels", [1, 3, 4])
+def test_smooth_colors_roundtrip(channels):
+    """Gradients fill the histograms, wrap around at 0 and 255, and make them halve."""
+    rnd = random.Random(channels)
+    colors = [sum(((x * (5 + c) + y * 3 + rnd.randint(0, 1)) & 255) << 8 * c for c in range(channels))
+              for y in range(30) for x in range(50)]
+    data = encode_colors(colors, 50, 30, channels)
+    assert decode_colors(data, 50, 30, channels) == colors
+    assert len(data) < 1500 * channels * 0.6
+
+
+def test_byte_arithmetic():
+    rnd = random.Random(5)
+    for _ in range(200):
+        a, b = [bytes(rnd.choice((0, 1, 127, 128, 255, rnd.randrange(256))) for _ in range(4)) for _ in "ab"]
+        i, j = int.from_bytes(a, "big"), int.from_bytes(b, "big")
+        assert _minus(i, j).to_bytes(4, "big") == bytes((p - q) & 255 for p, q in zip(a, b))
+        assert _plus(i, j).to_bytes(4, "big") == bytes((p + q) & 255 for p, q in zip(a, b))
+
+
 @pytest.mark.parametrize("w,h", [(1, 40), (40, 1), (3, 30), (64, 20)])
 def test_stretches(w, h):
     """Repeated rows and tiles, that break at various places."""
@@ -155,8 +187,9 @@ def test_photo_sizes(w, h):
 
 def test_photos_are_coded_as_photos(tmp_path, capsys):
     rnd = random.Random(1)
-    planes = [[[int(110 + 50 * math.sin(x / 9 + c) + 40 * math.cos(y / 7) + rnd.gauss(0, 3)) for x in range(64)]
-               for y in range(64)] for c in range(3)]
+    grain = [[rnd.gauss(0, 6) for _ in range(64)] for _ in range(64)]  # as in photos, mostly the same in all channels
+    planes = [[[int(110 + 40 * math.sin(x / 9 + c) + 30 * math.cos(y / 7) + grain[y][x] + rnd.gauss(0, 1))
+                for x in range(64)] for y in range(64)] for c in range(3)]
     img = mahi.JxlImage(64, 64, planes, 8, 3, False)
     data, how = encode_with_info(img, libjxl=False)
     assert how == "photo" and mahi.decode(data).planes == planes

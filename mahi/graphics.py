@@ -9,9 +9,12 @@ Three kinds of questions code the pixels, from cheap to costly:
 * If not, its channels are coded bit by bit, after asking if it is the colour last
   seen with the same first channels.
 
-Every yes/no question is predicted by many small statistics, one per context, which
-two sets of learned weights combine. Encoder and decoder run the same function and
-learn the same way. All arithmetic is integer, so files decode alike everywhere.
+Every yes/no question is predicted by many small statistics, one per context. For the
+bits of a channel, simple formulas such as left + above - above left also predict its
+value; a histogram of how far off each formula was so far says how likely each bit is.
+(That idea is from paq8px.) Two or three sets of learned weights combine all of these.
+Encoder and decoder run the same function and learn the same way. All arithmetic is
+integer, so files decode alike everywhere.
 """
 
 from __future__ import annotations
@@ -30,20 +33,26 @@ CANDIDATES = 3         # and one more: what followed the same neighbours
 MIN_REPEAT = 8         # a repeat must have held for this long to ask for a stretch
 UNLIKELY = 9830        # candidates less likely than this (of 65536) are not asked
 RARELY = 31457         # the same for the colour last seen with the same first channels
+MAX_BIN = 20           # histograms are halved when a bin has more than this
 ORDERS = {1: (0,), 2: (1, 0), 3: (1, 0, 2), 4: (3, 1, 0, 2)}  # alpha first, then green
 
 # Kinds of questions, and the weights that new weight sets start with, in units of
-# 2**-16: one per context and one for the constant. Learned from 28 graphics.
-ASK, SPAN, BREAK, FIRST, WHOLE, LATER = range(6)
+# 2**-16: one per context, one per histogram, and one for the constant.
+ASK, SPAN, BREAK, FIRST, WHOLE, SECOND, LATER = range(7)
 START = (
-    (10600, 10000, 18500, 26000, 14500, 12400, 17300, 13800, 15300, 17200),
-    (10000, 13100, 18600, 11600, 9200, 14100, 13100, 11300),
-    (22900, 15800, 24300, 19000),
-    (6400, 9100, 16700, 14500, 12900, 12400, 13000, 13400, 12100, 7500, 8100, 13000, 11800, 9500, 11000),
-    (11500, 15200, 10100, 12400, 12000, 10200, 7400, 10200, 12600, 9500),
-    (4300, 18500, 12800, 14600, 8800, 8600, 9400, 13300, 11900, 10100, 11500, 13400, 11400, 12700, 15200,
-     13100, 11000),
+    (5400, 2800, 16600, 31200, 8900, 16700, 10700, 15300, 7600, 3200, 11800, 10600, 14800),
+    (9300, 16900, 17400, 15200, 5100, 15000, 15300, 10700),
+    (23600, 9100, 23200, 3200),
+    (3100, 6500, 17500, 16100, 11200, 10700, 11500, 7800, 4800, 4800, 10800, 8900, 5500, 3500, 2300, 7900, 4300,
+     7100, 4600, 3100, 4700, 4000, 4300, 6000, 7400, 5100, 4200, 6100),
+    (13500, 16900, 9800, 15700, 12500, 11000, 5800, 11300, 15900, 10600),
+    (-1900, 21600, 6300, 10900, 3400, 14000, 8500, 3500, 5800, 9500, 12600, 9900, 2200, 2800, 4200, 4900, 7600,
+     7600, 2800, 5300, 4200, 4500, 6500, 4100, 2500, 2300, 4900, 7800, 6400, 10300, 5900, 4300, 6900),
+    (-2300, 20700, 12800, 13300, 2600, 13900, 7100, 1900, 11100, 7800, 10100, 9700, 400, 2100, 2600, 4600, 5200,
+     6500, 2500, 4900, 4000, 3600, 5700, 3600, 9000, 4900, 9400, 7700, 7200, 8100, 7200, 6200, 12300, 12200,
+     7500, 7800),
 )
+LOW, HIGH = 0x7F7F7F7F, 0x80808080  # to calculate with the bytes of a colour at once
 
 
 def encode_colors(colors: list[int], w: int, h: int, channels: int, below: float = float("inf")) -> bytes:
@@ -51,16 +60,17 @@ def encode_colors(colors: list[int], w: int, h: int, channels: int, below: float
 
     Gives up with TooLong once the result has ``below`` bytes.
     """
-    coder = _Coder(w * h, None)
+    coder = _Coder(w * h, None, START)
     _Model(coder, array("q", colors), w, h, channels).run(below)
     coder.out.append((coder.lo >> 24) + 1)  # one byte is enough to end inside the interval
     return bytes(coder.out)
 
 
-def decode_colors(data: bytes, w: int, h: int, channels: int) -> list[int]:
-    coder = _Coder(w * h, data)
+def decode_colors(data: bytes, w: int, h: int, channels: int, model=None, start=START) -> list[int]:
+    """``model`` and ``start`` are given for files of an earlier version."""
+    coder = _Coder(w * h, data, start)
     colors = array("q", [0]) * (w * h)
-    _Model(coder, colors, w, h, channels).run()
+    (model or _Model)(coder, colors, w, h, channels).run()
     if coder.pos != len(data) + 3:
         raise JxlError("damaged .mahi file: it has extra bytes")
     return colors.tolist()
@@ -105,10 +115,26 @@ def _distance(d: int) -> int:
     return z + 32 if d < 0 else z
 
 
+def _minus(a: int, b: int) -> int:
+    """a - b in each of four bytes."""
+    return ((a | HIGH) - (b & LOW)) ^ ((a ^ ~b) & HIGH)
+
+
+def _plus(a: int, b: int) -> int:
+    return ((a & LOW) + (b & LOW)) ^ ((a ^ b) & HIGH)
+
+
+@lru_cache(1 << 16)
+def _largest(d: int) -> int:
+    """A class for the largest of four differences."""
+    return _bucket(max(min(v, 256 - v) for v in d.to_bytes(4, "big")))
+
+
 class _Coder:
     """Binary arithmetic coder plus the mixed prediction of each bit."""
 
-    def __init__(self, pixels: int, data: bytes | None):
+    def __init__(self, pixels: int, data: bytes | None, start):
+        self.start = start
         bits = 16
         while bits < 22 and (1 << bits) < pixels * 32:
             bits += 1
@@ -116,7 +142,7 @@ class _Coder:
         self.p = array("I", [1 << 21]) * (1 << bits)
         self.check = array("H", [0]) * (1 << bits)
         self.count = bytearray(1 << bits)
-        self.sets1, self.sets2 = {}, {}  # number -> [weights, how often used]
+        self.sets1, self.sets2, self.sets3 = {}, {}, {}  # number -> [weights, how often used]
         self.curves = {}
         self.data = data
         self.out = bytearray()
@@ -125,8 +151,11 @@ class _Coder:
         self.x = int.from_bytes((data[:4] + bytes(4))[:4], "big") if data is not None else 0
         self.logit, self.squash, self.rates, _ = _tables()
 
-    def code(self, bit, contexts, kind: int, set1: int, set2: int) -> int:
-        """Encode ``bit``, or decode and return it. ``contexts``: one hash each."""
+    def code(self, bit, contexts, kind: int, set1: int, set2: int, more=(), set3: int = -1) -> int:
+        """Encode ``bit``, or decode and return it.
+
+        ``contexts``: one hash each. ``more``: further predictions, as logits.
+        """
         logit, squash, rates = self.logit, self.squash, self.rates
         P, check, count, shift = self.p, self.check, self.count, self.shift
         slots, x = [], []
@@ -143,18 +172,28 @@ class _Coder:
                     count[a] = 0
             slots.append(a)
             x.append(logit[P[a] >> 6] if count[a] else 0)
+        x += more
         x.append(614)
         s1, s2 = self.sets1.get(set1), self.sets2.get(set2)
         if s1 is None:
-            s1 = self.sets1[set1] = [list(START[kind]), 0]
+            s1 = self.sets1[set1] = [list(self.start[kind]), 0]
             self.curves[set1] = [squash[max(-LIMIT, min(LIMIT, (j - 16) * 1536)) + LIMIT] for j in range(33)]
         if s2 is None:
-            s2 = self.sets2[set2] = [list(START[kind]), 0]
+            s2 = self.sets2[set2] = [list(self.start[kind]), 0]
         w1, n1 = s1
         w2, n2 = s2
         d = sum(map(mul, w1, x)) >> 16
         e = sum(map(mul, w2, x)) >> 16
-        t = (d + e) >> 1
+        if set3 < 0:
+            t = (d + e) >> 1
+        else:
+            s3 = self.sets3.get(set3)
+            if s3 is None:
+                s3 = self.sets3[set3] = [list(self.start[kind]), 0]
+            w3, n3 = s3
+            t = sum(map(mul, w3, x)) >> 16
+            p3 = squash[(-LIMIT if t < -LIMIT else LIMIT if t > LIMIT else t) + LIMIT]
+            t = (d + e + t) // 3
         t = -LIMIT if t < -LIMIT else LIMIT if t > LIMIT else t
         p1 = squash[(-LIMIT if d < -LIMIT else LIMIT if d > LIMIT else d) + LIMIT]
         p2 = squash[(-LIMIT if e < -LIMIT else LIMIT if e > LIMIT else e) + LIMIT]
@@ -195,6 +234,13 @@ class _Coder:
         if not -SMALL_ERROR <= e <= SMALL_ERROR:
             e *= RATE + EARLY_RATE // (16 + n2)
             s2[0] = [w + ((v * e + 16777216) >> 25) for w, v in zip(w2, x)]
+        if set3 >= 0:
+            if n3 < 4000:
+                s3[1] = n3 + 1
+            e = goal - p3
+            if not -SMALL_ERROR <= e <= SMALL_ERROR:
+                e *= RATE + EARLY_RATE // (16 + n3)
+                s3[0] = [w + ((v * e + 16777216) >> 25) for w, v in zip(w3, x)]
         if bit:
             curve[j] += (65535 - curve[j]) * (1024 - f) // 51200
             curve[j + 1] += (65535 - curve[j + 1]) * f // 51200
@@ -221,6 +267,7 @@ class _Model:
         # Colours last seen with the same first channels: after the same left pixel, and
         # anywhere. How often that held, and how likely it is to help.
         self.full, self.good = ({}, {}), ({}, {})
+        self.errors = {}  # histograms of the errors of the formulas
         self.whole = [[32768, 32768] for _ in range(4)]
 
     def run(self, below: float = float("inf")) -> None:
@@ -290,10 +337,7 @@ class _Model:
             pattern = 1
             for i in range(1, 10):
                 pattern = pattern * 11 + near.index(near[i])
-            contexts = (
-                _mix(101, W), _mix(102, N), _hash(105, W, N, NW, NE), _mix(109, pattern), _hash(111, W, WW, N),
-                _hash(114, r[0] & M64, run[0]), _hash(116, r[best] & M64, W, N), _mix(117, x),
-                _hash(119, run[1], recent))
+            surroundings = self._surroundings(near, r, run, best, pattern, x, recent)
             edges = ((W == N) | (N == NW) << 1 | (N == NE) << 2 | (W == WW) << 3) * 10 + run[best]
             wrong = [broken] if broken >= 0 else []
             hit, last = False, 0
@@ -303,7 +347,7 @@ class _Model:
                     continue
                 i = 3 if sources[j] == 9 else j
                 which = i * 4 + ((c == r[0]) | (c == r[1]) << 1)
-                if code(c == v, [_mix(k, which) for k in contexts], ASK, which, i * 160 + edges):
+                if self._ask(c, v, surroundings, i, which, i * 160 + edges):
                     hit, v = True, c
                     break
                 wrong.append(c)
@@ -322,6 +366,24 @@ class _Model:
             for m in 0, 1:
                 length[m] = min(65535, length[m] + 1) if where[m] >= 0 and r[m] == v else 0
             at += 1
+
+    def _surroundings(self, near, r, run, best: int, pattern: int, x: int, recent: int):
+        """What the questions about all candidates for a pixel have in common."""
+        W, N, NW, NE, WW = near[:5]
+        across, down, ahead = _minus(W, WW), _minus(W, NW), _minus(NE, N)
+        contexts = (
+            _mix(101, W), _mix(102, N), _hash(105, W, N, NW, NE), _mix(109, pattern),
+            _hash(114, r[0] & M64, run[0]), _hash(116, r[best] & M64, W, N), _mix(117, x),
+            _hash(119, run[1], recent), _hash(133, across, _minus(N, NW), down, ahead), _mix(135, ahead))
+        return contexts, _plus(down, N), _plus(across, W), pattern, _largest(down)
+
+    def _ask(self, c: int, v: int, surroundings, i: int, which: int, set2: int) -> int:
+        """Is the pixel ``v`` the candidate ``c``?"""
+        contexts, gradient, line, pattern, steep = surroundings
+        off = _minus(c, gradient)
+        contexts = [_mix(k, which) for k in contexts]
+        contexts += _hash(141, off, pattern, which), _hash(144, off, _minus(c, line), which)
+        return self.code(c == v, contexts, ASK, which, set2, (), (i * 10 + _largest(off)) * 10 + steep)
 
     def _look(self, at: int, x: int, y: int):
         """The 12 nearest pixels, and two more. Outside the image a neighbour is repeated."""
@@ -432,8 +494,9 @@ class _Model:
     def _new_color(self, v, near, r, x: int, wrong: list[int]) -> int:
         """Code a colour that is none of ``wrong``, one channel after the other."""
         code = self.code
-        W, N, NW, NE, WW, NN, NEE, _, NNE, _ = near[:10]
-        got = mask = first = off = before = 0
+        W, N, NW, NE, WW, NN, NEE, NWW, NNE, _, WWW, NNN = near
+        logit = self.coder.logit
+        got = mask = first = last = last2 = off = before = 0
         for o, channel in enumerate(self.order):
             sh = 8 * channel
             if o:
@@ -441,20 +504,24 @@ class _Model:
                 if known >= 0:
                     return known
             w, n, nw, ne, ww, nn = [c >> sh & 255 for c in near[:6]]
+            nee, nww, nne, www, nnn = [c >> sh & 255 for c in (NEE, NWW, NNE, WWW, NNN)]
             gradient = _clip(w + n - nw)
-            moved, up, left = _clip(gradient + off), _clip(2 * n - nn + off), _clip(2 * w - ww + off)
+            moved = _clip(gradient + off)
             # Contexts: exact ones, that the bits so far are added to; does a guess fit so far,
             # and which bit does it expect; how far a guess is from the middle of what is left.
             if not o:
                 exact = [
                     _mix(7008, 0), _mix(7007, gradient >> 2), _hash(7011, W, WW), _hash(7020, N, NN),
-                    _hash(7023, NE, NEE), _mix(7021, sum((c >> sh & 255) >> 6 << 2 * i for i, c in enumerate(near[:10]))),
+                    _hash(7023, NE, NEE),
+                    _mix(7021, sum((c >> sh & 255) >> 6 << 2 * i for i, c in enumerate(near[:10]))),
                     _mix(7022, (w - nw + 256) >> 4 | (n - nw + 256) >> 4 << 6 | (ne - n + 256) >> 4 << 12 | w >> 5 << 18),
-                    _mix(7025, w >> 2 | n >> 2 << 6 | ne >> 2 << 12 | nw >> 2 << 18),
                     _mix(7027, n >> 4 | nn >> 4 << 4 | w >> 4 << 8 | ww >> 4 << 12), _mix(7031, x)]
-                fits = ((8009, up), (8010, left))
-                fars = ((8206, _clip(n + ne - (NNE >> sh & 255))),)
-                chosen = ne, gradient
+                fits = ((8009, _clip(2 * n - nn)), (8010, _clip(2 * w - ww)))
+                fars = ((8206, _clip(n + ne - nne)),)
+                formulas = (
+                    w, n, w + n - nw, n + ne - nne, 2 * w - ww, 2 * n - nn, (w + ne) >> 1, w + ne - n, ne,
+                    (w + nee) >> 1, 3 * w - 3 * ww + www, 3 * n - 3 * nn + nnn, (2 * w + 2 * n + ne - nw + 2) >> 2,
+                    nw + w - nww)
             else:
                 seen = _mix(o + 1, got)
                 v0 = got >> first & 255
@@ -463,15 +530,34 @@ class _Model:
                 exact = [
                     _mix(7008, o), _mix(7001, seen), _hash(7007, o, moved >> 2, before >> 3),
                     _hash(7015, seen, r[0] & M64, r[1] & M64), _hash(9018, o, (3 * w + 3 * n - 2 * nw + ne + 512) >> 4),
-                    _hash(9022, o, up), _hash(9023, o, left), _hash(7003, seen, N),
+                    _hash(7003, seen, N),
                     _hash(7024, seen, w >> 5 | n >> 5 << 3 | nw >> 5 << 6 | ne >> 5 << 9 | ww >> 5 << 12 | nn >> 5 << 15)]
-                fits = ((8003, moved), (8004, before), (8005, edge))
+                fits = ((8004, before),)
                 fars = ((8200, _between(fw, fn, w, n, v0)), (8201, edge), (8202, _between(fn, fww, n, ww, v0)))
-                chosen = moved, edge
+                # The same formulas for the channel before, whose value is known here.
+                w1, n1, ne1, ww1, nn1, nne1 = [c >> last & 255 for c in (W, N, NE, WW, NN, NNE)]
+                formulas = [
+                    w, n, w + n - nw, n + ne - nne, 2 * w - ww, 2 * n - nn, (w + ne) >> 1, w + ne - n,
+                    nw, ne, (w + nee) >> 1, (2 * w + 2 * n + ne - nw + 2) >> 2,
+                    before, before + n - n1, before + ne - ne1,
+                    before + 2 * w - ww - 2 * w1 + ww1, before + 2 * n - nn - 2 * n1 + nn1, edge,
+                    before + w + ne - n - w1 - ne1 + n1, before + n + ne - nne - n1 - ne1 + nne1]
+                if o > 1:
+                    v2, w2, n2 = [c >> last2 & 255 for c in (got, W, N)]
+                    formulas += v2 + w - w2, v2 + n - n2, v2 + w + n - nw - w2 - n2 + (NW >> last2 & 255)
+            spread = _bucket(max(w, n, nw, ne) - min(w, n, nw, ne))
+            errors = []
+            for i, e in enumerate(formulas):
+                k = (o * 32 + i) * 10 + spread
+                h = self.errors.get(k)
+                if h is None:
+                    h = self.errors[k] = [0] * 513  # 256 counts, the same again, and their sum
+                errors.append((h, e & 255))
+            totals = [h[512] for h, _ in errors]
+            slopes = (w > n) | (w > nw) << 1 | (n > nw) << 2 | (n > ne) << 3 | (w > ww) << 4 | (n > nn) << 5
             guesses = w, n, gradient, moved
-            right = [1, 1, 1, 1]  # which guesses, fits and chosen ones agree with all bits so far
+            right = [1, 1, 1, 1]  # which guesses and fits agree with all bits so far
             fit = [1] * len(fits)
-            picked = [1, 1]
             node = 1
             for b in range(7, -1, -1):
                 place = o * 8 + b
@@ -486,22 +572,43 @@ class _Model:
                     contexts.append(_small(k, place, fit[i] * 2 + (e >> b & 1)))
                 for k, e in fars:
                     contexts.append(_small(k, place, _distance(e - middle)))
-                bit = code(None if v is None else v >> (sh + b) & 1, contexts, LATER if o else FIRST, 32 + place,
-                           640 + place * 16 + (right[0] | right[1] << 1 | picked[0] << 2 | picked[1] << 3))
+                # How often was the value so far off that the bit is 1? Only values with the known bits count.
+                half = 1 << b
+                start = node << (b + 1) & 255
+                above, more = [], []
+                for (h, e), total in zip(errors, totals):
+                    if total:
+                        i = (start - e & 255) + half
+                        n1 = sum(h[i:i + half])
+                        above.append(n1)
+                        more.append(logit[(n1 + 1 << 16) // (total + 2)])
+                    else:
+                        above.append(0)
+                        more.append(0)
+                part = 0 if b == 7 else 1 if b == 6 else 2 if b > 2 else 3
+                bit = code(None if v is None else v >> (sh + b) & 1, contexts, (FIRST, SECOND, LATER, LATER)[o],
+                           32 + place, 2000 + slopes * 16 + o * 4 + part, more)
+                totals = above if bit else [i - j for i, j in zip(totals, above)]
                 for i in 0, 1, 2, 3:
                     if guesses[i] >> b & 1 != bit:
                         right[i] = 0
                 for i, (k, e) in enumerate(fits):
                     if e >> b & 1 != bit:
                         fit[i] = 0
-                for i in 0, 1:
-                    if chosen[i] >> b & 1 != bit:
-                        picked[i] = 0
                 node = node * 2 + bit
             before = node & 255
+            for h, e in errors:
+                i = before - e & 255
+                h[i] += 1
+                h[i + 256] += 1
+                h[512] += 1
+                if h[i] > MAX_BIN:
+                    half = [k >> 1 for k in h[:256]]
+                    h[:] = half + half + [sum(half)]
             got |= before << sh
             mask |= 255 << sh
             off = before - gradient
             if not o:
                 first = sh
+            last, last2 = sh, last
         return got

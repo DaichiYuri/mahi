@@ -146,7 +146,7 @@ A file coded by context mixing has its own simple format:
 | Bytes | Content |
 |---|---|
 | 2 | signature `FF 4E` |
-| 1 | high 4 bits: 1 photo coder, 2 graphics coder; then flags: 1 RGB, 2 has alpha, 4 all pixels grey, 8 alpha 255 everywhere |
+| 1 | high 4 bits: 1 photo coder, 3 graphics coder (2: its earlier version, still read); then flags: 1 RGB, 2 has alpha, 4 all pixels grey, 8 alpha 255 everywhere |
 | 1 to 4 each | width-1 and height-1, 7 bits per byte, lowest first |
 | ... | the coded pixels, without channels that the flags imply |
 | 4 | CRC-32 of the decoded planes, big-endian |
@@ -181,6 +181,10 @@ WebP and 15.2% smaller than JPEG XL. The price is time, shown as the average per
 images running at once. [samples/](samples/README.md) has the details and 16 of the images.
 `bench/corpus.py` measures your own.
 
+These numbers are from commit `cb3e105`. The graphics coder has since been changed: it is 8.6%
+smaller on the 33 graphics and icons used to develop it, and takes about 1.5 times as long. It
+has not yet been measured on images that were not used for its development.
+
 ## Limits and next steps
 
 * It is slow: up to 128 s to encode and 50 s to decode for these images, the largest of which has
@@ -201,6 +205,7 @@ python bench/codecs.py [your.png ...]     # against PNG, WebP, AVIF, JPEG XL, ..
 `mahi/shapes.py` holds the layer format and rasteriser, `mahi/shapefit.py` and
 `mahi/stampfit.py` the search, `mahi/smooth.py` and `mahi/smoothfit.py` the same for smooth
 shapes, `mahi/graphics.py` and `mahi/photo.py` the two context-mixing coders,
+`mahi/graphics2.py` the reader for files of the earlier graphics coder,
 `mahi/mixing.py` their file format, `mahi/encoder.py` the choice between candidates and
 `mahi/libjxl.py` the fallback. The decoder modules come from pyjxl, whose README maps
 them to the libjxl sources. The tests check that libjxl decodes the standard `.jxl`
