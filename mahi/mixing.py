@@ -23,6 +23,7 @@ from __future__ import annotations
 import zlib
 from array import array
 from functools import lru_cache
+from itertools import chain
 
 from .bitstream import JxlError
 from .decoder import JxlImage
@@ -39,6 +40,7 @@ MATCH_BITS = 16
 MAX_PIXELS = 1 << 24   # a damaged header must not ask for more
 MAX_COLORS = 0.2       # more distinct colours per pixel than this: hardly ever worth trying
 MAX_WORK = 2_000_000   # yes/no questions; this many take about two minutes, also to decode
+MAX_KNOWN = 20_000     # surroundings remembered, to limit memory
 RGB, ALPHA, GREY, OPAQUE = 1, 2, 4, 8
 ORDERS = {1: (0,), 2: (1, 0), 3: (1, 0, 2), 4: (3, 1, 0, 2)}  # alpha first, then green
 
@@ -170,8 +172,10 @@ class _Coder:
             used1[set1] = n1 + 1
         if n2 < 4000:
             used2[set2] = n2 + 1
-        w1[:] = [w + ((v * e1 + 16777216) >> 25) for w, v in zip(w1, x)]
-        w2[:] = [w + ((v * e2 + 16777216) >> 25) for w, v in zip(w2, x)]
+        if not -738 <= e1 <= 738:  # otherwise every change rounds to 0, as |v| <= LIMIT
+            w1[:] = [w + ((v * e1 + 16777216) >> 25) for w, v in zip(w1, x)]
+        if not -738 <= e2 <= 738:
+            w2[:] = [w + ((v * e2 + 16777216) >> 25) for w, v in zip(w2, x)]
         if bit:
             curve[j] += (65535 - curve[j]) * (1024 - f) // 51200
             curve[j + 1] += (65535 - curve[j + 1]) * f // 51200
@@ -243,14 +247,18 @@ def can_mix(image: JxlImage) -> bool:
             and image.extra_channel_types in ([], [0]) and image.width * image.height <= MAX_PIXELS)
 
 
+def few_colors(image: JxlImage) -> bool:
+    """Is this more like a graphic than like a photo?"""
+    colors = set(zip(*(chain.from_iterable(p) for p in image.planes)))
+    return len(colors) <= max(MAX_COLORS * image.width * image.height, 256)
+
+
 def worth_mixing(image: JxlImage) -> bool:
     """A quick guess whether context mixing may win in reasonable time."""
-    if not can_mix(image):
+    if not can_mix(image) or image.width * image.height > MAX_WORK or not few_colors(image):
         return False
     _, planes = _simplify(image)
     w, colors = image.width, _pack(planes)
-    if len(colors) > MAX_WORK or len(set(colors)) > max(MAX_COLORS * len(colors), 256):
-        return False
     new = sum(v != left and v != up and v != before and v != after for v, left, up, before, after in zip(
         colors[w:], colors[w - 1:], colors, [None] + colors, colors[1:]))
     return len(colors) + 8 * len(planes) * new <= MAX_WORK
@@ -317,7 +325,7 @@ def encode_colors(colors: list[int], w: int, h: int, channels: int, below: float
     """
     coder = _Coder(w * h, None)
     coder.below = below
-    _run(coder, list(colors), w, h, channels)
+    _run(coder, colors, w, h, channels)
     coder.out.append((coder.lo >> 24) + 1)  # one byte is enough to end inside the interval
     return bytes(coder.out)
 
@@ -331,86 +339,167 @@ def decode_colors(data: bytes, w: int, h: int, channels: int) -> list[int]:
     return colors
 
 
-def _run(coder: _Coder, im: list[int], w: int, h: int, channels: int) -> None:
+class _Surroundings:
+    """What the coder derives from the pixels around one position.
+
+    Graphics repeat the same surroundings over and over, so these are kept.
+    """
+
+    __slots__ = ("near", "mid", "slots", "edges", "same", "fixed", "questions")
+
+    def __init__(self, near, right2, left2, row, above):
+        """``near``: the 12 nearest pixels. ``right2`` and ``left2``: two rows up and two to
+        the side. ``row``: 4 to 11 to the left. ``above``: 3 to 6 right and left, one row up."""
+        mix = _mix
+        W, N, NW, NE, WW, NN = near[:6]
+        key = 1
+        for v in near[:6]:
+            key = mix(key, v)
+        mid = key
+        for v in near[6:]:
+            key = mix(key, v)
+        big = huge = mix(mix(key, right2), left2)
+        for v in row:
+            huge = mix(huge, v)
+        for v in above:
+            huge = mix(huge, v)
+        same = 1
+        for i in range(1, 10):
+            same = same * 11 + near.index(near[i])
+        self.near, self.mid, self.same = near, mid, same
+        self.slots = [mix(k, m) >> (64 - MATCH_BITS) for m, k in enumerate((mid, big, huge))]
+        self.edges = (W == N) | (N == NW) << 1 | (N == NE) << 2 | (W == WW) << 3
+        self.fixed = [
+            mix(100, 0), mix(101, W), mix(102, N), mix(mix(103, W), N), mix(mix(mix(104, W), N), NW),
+            mix(mix(mix(mix(105, W), N), NW), NE), mix(106, mid), mix(107, big), mix(108, huge), mix(109, same),
+            mix(mix(110, N), NE), mix(mix(mix(111, W), WW), N), mix(mix(mix(112, N), NN), W)]
+        self.questions = {}
+
+    def ask(self, state):
+        """The yes/no questions for this pixel: (colour, contexts, both weight sets) each.
+
+        ``state``: the three repeat predictions, how long each has held, recent results.
+        """
+        mix = _mix
+        r0, r1, r2, run0, run1, run2, recent = state
+        repeat, run = state[:3], state[3:6]
+        best = 2 if run2 else 1 if run1 else 0
+        W, N, NW, NE, WW, NN = self.near[:6]
+        likely = [repeat[best]] if run[best] >= 5 else []
+        candidates = []
+        for c in likely + [W, N, r1, r0, NE, NW, WW, NN]:
+            if c >= 0 and c not in candidates:
+                candidates.append(c)
+                if len(candidates) == MAX_CANDIDATES:
+                    break
+        contexts = self.fixed + [
+            mix(mix(113, r1 & M64), run1), mix(mix(114, r0 & M64), run0), mix(mix(115, r2 & M64), run2),
+            mix(mix(mix(116, repeat[best] & M64), W), N), 0,  # 0: the column, filled in later
+            mix(mix(118, self.same), run1 * 16 + run0), mix(mix(119, run2 * 16 + run1), recent)]
+        out = []
+        for j, c in enumerate(candidates):
+            agree = (c == r0) | (c == r1) << 1 | (c == r2) << 2
+            which = j * 8 + agree
+            out.append((c, [mix(k, 1000003 + which) for k in contexts], which,
+                        j * 160 + self.edges * 10 + run[best]))
+        return out
+
+
+def _look(im, x: int, y: int, w: int) -> _Surroundings:
+    """The surroundings of any pixel; places outside the image repeat a neighbour."""
+    at = y * w + x
+    fallback = im[at - w] if y else im[at - 1] if x else 0
+
+    def g(dx, dy):
+        if y + dy >= 0 and 0 <= x + dx < w:
+            return im[at + dy * w + dx]
+        return fallback if dy or not x else im[at - 1]
+
+    near = (g(-1, 0), g(0, -1), g(-1, -1), g(1, -1), g(-2, 0), g(0, -2), g(2, -1), g(-2, -1), g(1, -2),
+            g(-1, -2), g(-3, 0), g(0, -3))
+    return _Surroundings(near, g(2, -2), g(-2, -2), [g(-i, 0) for i in range(4, 12)],
+                         [g(i, -1) for k in range(3, 7) for i in (k, -k)])
+
+
+def _run(coder: _Coder, colors: list[int], w: int, h: int, channels: int) -> None:
+    """Encode ``colors``, or fill them in when ``coder`` decodes."""
     decoding = coder.data is not None
     code, mix = coder.code, _mix
+    im = array("I", colors)
     tables = [array("i", [-1]) * (1 << MATCH_BITS) for _ in range(3)]
-    where, length = [-1] * 3, [0] * 3
+    t0, t1, t2 = tables
+    p0 = p1 = p2 = -1   # where each repeat predictor reads
+    n0 = n1 = n2 = 0    # for how many pixels it has been right
+    bucket = [_bucket(n) for n in range(257)]
+    columns = {}        # per question: the contexts for each column
+    known = {}
     recent = 0
     for y in range(h):
         if not decoding and len(coder.out) >= coder.below:
             raise _TooLong
         for x in range(w):
             at = y * w + x
-            fallback = im[at - w] if y else im[at - 1] if x else 0
+            if y > 2 and 11 <= x < w - 6:
+                up = at - w
+                place = (im[at - 11:at].tobytes(), im[up - 6:up + 7].tobytes(),
+                         im[up - w - 2:up - w + 3].tobytes(), im[up - w - w])
+                around = known.get(place)
+                if around is None:
+                    if len(known) > MAX_KNOWN:
+                        known.clear()
+                    around = known[place] = _look(im, x, y, w)
+            else:
+                around = _look(im, x, y, w)
 
-            def g(dx, dy):
-                if y + dy >= 0 and 0 <= x + dx < w:
-                    return im[at + dy * w + dx]
-                return fallback if dy or not x else im[at - 1]
-
-            W, N, NW, NE, WW, NN = g(-1, 0), g(0, -1), g(-1, -1), g(1, -1), g(-2, 0), g(0, -2)
-            near = (W, N, NW, NE, WW, NN, g(2, -1), g(-2, -1), g(1, -2), g(-1, -2), g(-3, 0), g(0, -3))
-            key = 1
-            for i, v in enumerate(near):
-                key = mix(key, v)
-                if i == 5:
-                    mid = key
-            big = mix(mix(key, g(2, -2)), g(-2, -2))
-            huge = big
-            for i in range(4, 12):
-                huge = mix(huge, g(-i, 0))
-            for i in range(3, 7):
-                huge = mix(mix(huge, g(i, -1)), g(-i, -1))
-            same = 1
-            for i in range(1, 10):
-                same = same * 11 + near.index(near[i])
-
-            repeat, run = [], []
-            for m, k in enumerate((mid, big, huge)):
-                s = mix(k, m) >> (64 - MATCH_BITS)
-                if length[m] and where[m] >= 0:
-                    where[m] += 1
-                else:
-                    where[m] = tables[m][s]
-                    length[m] = int(where[m] >= 0)
-                tables[m][s] = at
-                repeat.append(im[where[m]] if where[m] >= 0 else -1)
-                run.append(_bucket(length[m]))
-            r0, r1, r2 = repeat
-            best = 2 if run[2] else 1 if run[1] else 0
-            likely = [repeat[best]] if run[best] >= 5 else []
-            candidates = []
-            for c in likely + [W, N, r1, r0, NE, NW, WW, NN]:
-                if c >= 0 and c not in candidates:
-                    candidates.append(c)
-                    if len(candidates) == MAX_CANDIDATES:
-                        break
-            u0, u1, u2 = r0 & M64, r1 & M64, r2 & M64
-            wn = mix(mix(103, W), N)
-            wn_nw = mix(mix(mix(104, W), N), NW)
-            contexts = (
-                mix(100, 0), mix(101, W), mix(102, N), wn, wn_nw, mix(mix(mix(mix(105, W), N), NW), NE),
-                mix(106, mid), mix(107, big), mix(108, huge), mix(109, same), mix(mix(110, N), NE),
-                mix(mix(mix(111, W), WW), N), mix(mix(mix(112, N), NN), W), mix(mix(113, u1), run[1]),
-                mix(mix(114, u0), run[0]), mix(mix(115, u2), run[2]), mix(mix(mix(116, repeat[best] & M64), W), N),
-                mix(117, x), mix(mix(118, same), run[1] * 16 + run[0]), mix(mix(119, run[2] * 16 + run[1]), recent))
-            edges = (W == N) | (N == NW) << 1 | (N == NE) << 2 | (W == WW) << 3
+            s0, s1, s2 = around.slots
+            if n0 and p0 >= 0:
+                p0 += 1
+            else:
+                p0 = t0[s0]
+                n0 = 1 if p0 >= 0 else 0
+            t0[s0] = at
+            if n1 and p1 >= 0:
+                p1 += 1
+            else:
+                p1 = t1[s1]
+                n1 = 1 if p1 >= 0 else 0
+            t1[s1] = at
+            if n2 and p2 >= 0:
+                p2 += 1
+            else:
+                p2 = t2[s2]
+                n2 = 1 if p2 >= 0 else 0
+            t2[s2] = at
+            r0 = im[p0] if p0 >= 0 else -1
+            r1 = im[p1] if p1 >= 0 else -1
+            r2 = im[p2] if p2 >= 0 else -1
+            state = (r0, r1, r2, bucket[n0 if n0 < 256 else 256], bucket[n1 if n1 < 256 else 256],
+                     bucket[n2 if n2 < 256 else 256], recent)
+            questions = around.questions.get(state)
+            if questions is None:
+                questions = around.questions[state] = around.ask(state)
 
             v = im[at]
-            for j, c in enumerate(candidates):
-                agree = (c == r0) | (c == r1) << 1 | (c == r2) << 2
-                q = 1000003 + j * 8 + agree
-                if code(c == v, [mix(k, q) for k in contexts], j * 8 + agree, j * 160 + edges * 10 + run[best]):
+            first = True
+            for c, contexts, set1, set2 in questions:
+                column = columns.get(set1)
+                if column is None:
+                    column = columns[set1] = [mix(mix(117, i), 1000003 + set1) for i in range(w)]
+                contexts[17] = column[x]
+                if code(c == v, contexts, set1, set2):
                     v = c
-                    recent = (recent << 2 | (j > 0)) & 255
+                    recent = (recent << 2 | (not first)) & 255
                     break
+                first = False
             else:
-                v = _new_color(code, None if decoding else v, channels, near, mid, u0, u1)
+                v = _new_color(code, None if decoding else v, channels, around.near, around.mid, r0 & M64, r1 & M64)
                 recent = (recent << 2 | 2) & 255
             im[at] = v
-            for m in range(3):
-                length[m] = min(length[m] + 1, 65535) if where[m] >= 0 and repeat[m] == v else 0
+            n0 = n0 + 1 if r0 == v else 0
+            n1 = n1 + 1 if r1 == v else 0
+            n2 = n2 + 1 if r2 == v else 0
+    if decoding:
+        colors[:] = im
 
 
 def _new_color(code, v, channels: int, near, mid: int, r0: int, r1: int) -> int:

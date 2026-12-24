@@ -96,3 +96,21 @@ def test_cli(tmp_path, capsys):
     assert main(["info", m]) == 0 and "context mixing" in capsys.readouterr().out
     assert main(["decode", m, b]) == 0
     assert mahi.decode(open(m, "rb").read()).planes == _image(60, 40, 3, 0).planes
+
+
+def test_a_clear_win_skips_the_search(monkeypatch):
+    """The full search only runs if the quick look is close to context mixing."""
+    from mahi import encoder
+    img = _image(60, 40, 3, 0)
+    efforts = []
+    real = encoder.FramePlan.__init__
+
+    def init(self, channels, nb_meta, transforms, dim, effort, *args, **kw):
+        efforts.append(effort)
+        real(self, channels, nb_meta, transforms, dim, effort, *args, **kw)
+    monkeypatch.setattr(encoder.FramePlan, "__init__", init)
+    monkeypatch.setattr(encoder, "MIXING_WINS", 1e9)
+    assert mahi.encode(img, libjxl=False)[:2] == b"\xff\x4e" and set(efforts) == {1}
+    monkeypatch.setattr(encoder, "MIXING_WINS", 1e-9)
+    mahi.encode(img, libjxl=False)
+    assert 2 in efforts
