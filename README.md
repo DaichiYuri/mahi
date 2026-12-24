@@ -167,14 +167,14 @@ is this package's own encoder without the libjxl fallback. Every file was decode
 |---|--:|--:|--:|--:|--:|--:|--:|
 | App screenshots | 14 | 179,155 | 68,952 | 81,547 | **47,435** | 43,553 | 8.2% |
 | Charts | 14 | 172,474 | 79,068 | 70,302 | **47,384** | 42,988 | 9.3% |
-| Cutouts | 8 | 853,840 | 537,254 | 474,632 | **426,191** | 386,306 | 9.4% |
-| Game screenshots | 16 | 1,371,738 | 973,862 | 888,509 | **772,344** | 696,135 | 9.9% |
+| Cutouts | 8 | 853,840 | 537,254 | 474,632 | **426,192** | 386,306 | 9.4% |
+| Game screenshots | 16 | 1,371,738 | 973,862 | 888,509 | **772,346** | 696,135 | 9.9% |
 | Large icons | 10 | 416,034 | 221,958 | 188,224 | **116,101** | 82,787 | 28.7% |
-| Small icons | 16 | 53,084 | 36,572 | 33,034 | **24,327** | 20,909 | 14.1% |
-| Photos | 12 | 1,164,118 | 925,874 | 868,812 | **803,903** | 761,356 | 5.3% |
-| Textures | 10 | 728,220 | 398,762 | 387,648 | **335,992** | 312,966 | 6.9% |
+| Small icons | 16 | 53,084 | 36,572 | 33,034 | **24,326** | 20,909 | 14.1% |
+| Photos | 12 | 1,164,118 | 925,874 | 868,812 | **803,902** | 761,356 | 5.3% |
+| Textures | 10 | 728,220 | 398,762 | 387,648 | **335,993** | 312,966 | 6.9% |
 | Web pages | 14 | 489,364 | 255,310 | 241,708 | **184,869** | 161,254 | 12.8% |
-| **All** | 114 | 5,428,027 | 3,497,612 | 3,234,416 | **2,758,546** | 2,508,254 | 9.1% |
+| **All** | 114 | 5,428,027 | 3,497,612 | 3,234,416 | **2,758,548** | 2,508,254 | 9.1% |
 
 `.mahi` is smaller than PNG, WebP and JPEG XL on every one of these images: in total 21.1% smaller
 than WebP and 14.7% smaller than JPEG XL. paq8px, a much stronger general compressor, is another
@@ -187,23 +187,23 @@ palette in paq8px, and its smaller result counts; the time is for that result al
 
 | Type | PNG | WebP lossless | JPEG XL e10 | `.mahi` | paq8px |
 |---|--:|--:|--:|--:|--:|
-| App screenshots | 0.01 s / 1.1 ms | 0.57 s / 0.7 ms | 0.33 s / 6.7 ms | 7.7 s / 2.8 s | 23 s / 20 s |
-| Charts | 9.5 ms / 0.9 ms | 0.63 s / 0.8 ms | 0.29 s / 6.1 ms | 4.8 s / 2.9 s | 22 s / 14 s |
-| Cutouts | 0.11 s / 2.4 ms | 3.4 s / 2.0 ms | 1.7 s / 0.02 s | 70 s / 18 s | 44 s / 39 s |
-| Game screenshots | 0.08 s / 2.3 ms | 2.8 s / 1.9 ms | 1.6 s / 0.02 s | 43 s / 16 s | 40 s / 46 s |
-| Large icons | 0.08 s / 3.4 ms | 1.5 s / 2.1 ms | 2.4 s / 0.04 s | 33 s / 17 s | 104 s / 99 s |
-| Small icons | 2.9 ms / 0.2 ms | 0.11 s / 0.4 ms | 0.07 s / 1.1 ms | 4.7 s / 2.0 s | 2.3 s / 2.4 s |
-| Photos | 0.04 s / 1.8 ms | 2.0 s / 1.8 ms | 1.2 s / 0.02 s | 24 s / 12 s | 28 s / 28 s |
-| Textures | 0.04 s / 1.3 ms | 2.0 s / 1.1 ms | 1.1 s / 9.7 ms | 23 s / 11 s | 22 s / 27 s |
-| Web pages | 0.02 s / 1.5 ms | 1.2 s / 1.1 ms | 0.67 s / 0.01 s | 26 s / 9.2 s | 28 s / 22 s |
-| **All** | 0.04 s / 1.6 ms | 1.5 s / 1.2 ms | 0.94 s / 0.01 s | 24 s / 9.2 s | 32 s / 33 s |
+| App screenshots | 0.01 s / 1.1 ms | 0.57 s / 0.7 ms | 0.33 s / 6.7 ms | 7.7 s / 2.5 s | 23 s / 20 s |
+| Charts | 9.5 ms / 0.9 ms | 0.63 s / 0.8 ms | 0.29 s / 6.1 ms | 4.5 s / 2.5 s | 22 s / 14 s |
+| Cutouts | 0.11 s / 2.4 ms | 3.4 s / 2.0 ms | 1.7 s / 0.02 s | 60 s / 9.7 s | 44 s / 39 s |
+| Game screenshots | 0.08 s / 2.3 ms | 2.8 s / 1.9 ms | 1.6 s / 0.02 s | 36 s / 11 s | 40 s / 46 s |
+| Large icons | 0.08 s / 3.4 ms | 1.5 s / 2.1 ms | 2.4 s / 0.04 s | 30 s / 15 s | 104 s / 99 s |
+| Small icons | 2.9 ms / 0.2 ms | 0.11 s / 0.4 ms | 0.07 s / 1.1 ms | 3.3 s / 1.7 s | 2.3 s / 2.4 s |
+| Photos | 0.04 s / 1.8 ms | 2.0 s / 1.8 ms | 1.2 s / 0.02 s | 18 s / 6.4 s | 28 s / 28 s |
+| Textures | 0.04 s / 1.3 ms | 2.0 s / 1.1 ms | 1.1 s / 9.7 ms | 18 s / 6.9 s | 22 s / 27 s |
+| Web pages | 0.02 s / 1.5 ms | 1.2 s / 1.1 ms | 0.67 s / 0.01 s | 24 s / 7.2 s | 28 s / 22 s |
+| **All** | 0.04 s / 1.6 ms | 1.5 s / 1.2 ms | 0.94 s / 0.01 s | 20 s / 6.5 s | 32 s / 33 s |
 
 [samples/](samples/README.md) has the details, an earlier test on 112 other images, and 16 of those.
 `bench/corpus.py` measures your own.
 
 ## Limits and next steps
 
-* It is slow: up to 169 s to encode and 42 s to decode for these images, the largest of which has
+* It is slow: up to 145 s to encode and 36 s to decode for these images, the largest of which has
   262,144 pixels. PNG, WebP and JPEG XL are far faster; paq8px is about as slow.
 * Context mixing handles 8-bit images only, and skips those that would take many minutes.
 * Stamps and hard-edged shapes need a palette (at most 4096 colours).
