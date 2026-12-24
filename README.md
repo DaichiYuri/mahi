@@ -160,34 +160,30 @@ Rasterising is integer only, so every decoder paints the same pixels.
 
 ## Results
 
-Total bytes of 112 test images that were not used to choose settings, lower is better. `.mahi`
+Total bytes of 114 test images that were not used to choose settings, lower is better. `.mahi`
 is this package's own encoder without the libjxl fallback. Every file was decoded and compared.
 
 | Type | Images | PNG | WebP lossless | JPEG XL e10 | `.mahi` | Encode | Decode |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| App screenshots | 14 | 245,206 | 90,348 | 106,270 | **67,267** | 10 s | 3 s |
-| Charts | 14 | 160,342 | 80,644 | 71,737 | **46,490** | 9 s | 3 s |
-| Cutouts | 8 | 572,716 | 361,188 | 309,418 | **280,891** | 49 s | 18 s |
-| Game screenshots | 16 | 1,133,869 | 797,550 | 766,141 | **643,188** | 42 s | 15 s |
-| Large icons | 10 | 399,534 | 211,738 | 183,115 | **125,099** | 43 s | 15 s |
-| Small icons | 16 | 65,727 | 46,032 | 42,803 | **34,569** | 7 s | 2 s |
-| Photos | 12 | 1,289,856 | 957,470 | 901,843 | **820,844** | 29 s | 14 s |
-| Textures | 10 | 620,148 | 339,078 | 351,861 | **302,690** | 19 s | 8 s |
-| Web pages | 12 | 663,705 | 426,640 | 397,040 | **333,283** | 34 s | 12 s |
-| **All** | 112 | 5,151,103 | 3,310,688 | 3,130,228 | **2,654,321** | 25 s | 9 s |
+| App screenshots | 14 | 179,155 | 68,952 | 81,547 | **47,435** | 10 s | 3 s |
+| Charts | 14 | 172,474 | 79,068 | 70,302 | **47,384** | 6 s | 4 s |
+| Cutouts | 8 | 853,840 | 537,254 | 474,632 | **426,191** | 148 s | 32 s |
+| Game screenshots | 16 | 1,371,738 | 973,862 | 888,509 | **772,344** | 87 s | 31 s |
+| Large icons | 10 | 416,034 | 221,958 | 188,224 | **116,101** | 53 s | 26 s |
+| Small icons | 16 | 53,084 | 36,572 | 33,034 | **24,327** | 5 s | 2 s |
+| Photos | 12 | 1,164,118 | 925,874 | 868,812 | **803,903** | 43 s | 22 s |
+| Textures | 10 | 728,220 | 398,762 | 387,648 | **335,992** | 40 s | 18 s |
+| Web pages | 14 | 489,364 | 255,310 | 241,708 | **184,869** | 49 s | 15 s |
+| **All** | 114 | 5,428,027 | 3,497,612 | 3,234,416 | **2,758,546** | 44 s | 16 s |
 
-`.mahi` is smaller than the others on every one of these images: in total 19.8% smaller than
-WebP and 15.2% smaller than JPEG XL. The price is time, shown as the average per image with five
-images running at once. [samples/](samples/README.md) has the details and 16 of the images.
-`bench/corpus.py` measures your own.
-
-These numbers are from commit `cb3e105`. The graphics coder has since been changed: it is 8.6%
-smaller on the 33 graphics and icons used to develop it, and takes about 1.5 times as long. It
-has not yet been measured on images that were not used for its development.
+`.mahi` is smaller than the others on every one of these images: in total 21.1% smaller than
+WebP and 14.7% smaller than JPEG XL. The price is time, shown as the average per image with eight
+images running at once. [samples/](samples/README.md) has the details, an earlier test on 112 other
+images, and 16 of those. `bench/corpus.py` measures your own.
 
 ## Limits and next steps
 
-* It is slow: up to 128 s to encode and 50 s to decode for these images, the largest of which has
+* It is slow: up to 409 s to encode and 75 s to decode for these images, the largest of which has
   262,144 pixels. The other codecs are far faster.
 * Context mixing handles 8-bit images only, and skips those that would take many minutes.
 * Stamps and hard-edged shapes need a palette (at most 4096 colours).
