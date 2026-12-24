@@ -4,7 +4,8 @@
 codestream with one addition, a layer painted before the pixels are coded:
 
 * **shapes**: areas of equal colour, as rectangles, circles, ellipses and polygons;
-* **stamps**: small pictures that repeat, such as letters, icons and tiles.
+* **stamps**: small pictures that repeat, such as letters, icons and tiles;
+* **smooth shapes**: antialiased rounded rectangles, ovals and outlines in true colour.
 
 Whatever the layer gets wrong stays in the normal pixel stream, so decoding is
 always exact.
@@ -25,9 +26,11 @@ Decoding needs only the standard library, except for repacked JPEGs (see below).
 
 ## How it works
 
+The short version. [ARCHITECTURE.md](ARCHITECTURE.md) explains every step, with pictures.
+
 ```
-pixels -> palette -> [stamps + shapes] -> MA tree -> prediction -> ANS / prefix codes
-       -> RCT     ----------------------> MA tree -> prediction -> ANS / prefix codes
+pixels -> [smooth shapes] -> palette -> [stamps + shapes] -> MA tree -> LZ77 -> ANS / prefix
+                          -> RCT     ----------------------> MA tree -> LZ77 -> ANS / prefix
        -> libjxl, if installed
                                                      the smallest result is written
 ```
@@ -65,6 +68,17 @@ charged its measured entropy.
 The score is an estimate, so candidates are then really encoded, with and without
 the layer, and the smallest is kept. **The layer never makes a file bigger.**
 
+**Smooth shapes** (`mahi/smoothfit.py`). An edge pixel is a blend of the colours on
+both sides, and the blend tells how much of the pixel the shape covers. The half-way
+line gives the outline to a fraction of a pixel. The layer is painted with 16 lines per
+pixel and subtracted from the colour channels first. It helps when the edges were
+antialiased by area. Pictures shrunk with a sharpening filter gain little.
+
+**Copies** (`mahi/lz77.py`). JPEG XL can repeat earlier residuals (LZ77). Repeats only
+stay equal if the prediction does not adapt, so the encoder also tries coding palette
+indices without prediction, chooses the copies, and learns contexts from the pixels
+that are left. This is standard JPEG XL.
+
 **The tree** (`mahi/modular/encode.py`) predicts pixels and picks their context. It is
 grown over all pixels, often to hundreds of leaves, then pruned at four strengths.
 Leaves with similar statistics share a histogram.
@@ -92,8 +106,10 @@ Without `imagecodecs`, only the second is available.
 A `.mahi` file is a JPEG XL codestream with two differences:
 
 * The signature is `FF 4D` instead of `FF 0A`.
-* Transform id 3, which JPEG XL leaves invalid, is the shape and stamp layer. It comes last in
-  the global transform list and applies to the only pixel channel.
+* Transform id 3, which JPEG XL leaves invalid, is a painted layer. The shape and stamp
+  layer comes last in the global transform list and applies to the only pixel channel.
+  The smooth layer comes first, applies to all channels, and starts with 31 in place of
+  value_bits. Its fields are in `mahi/smooth.py`.
 
 A file without the layer is byte for byte a JPEG XL file apart from the signature, so
 the format adds no overhead. JPEG XL decoders reject `.mahi` files instead of
@@ -120,54 +136,53 @@ previous one. The pictures are stacked in a sheet, an extra meta channel at inde
 holding pixel value + 1, with 0 for transparent.
 
 A repacked JPEG is `FF 4A` followed by a JPEG XL container with JPEG reconstruction data.
- Rasterising is integer
-only (`mahi/shapes.py`), so every decoder paints the same pixels.
+
+Rasterising is integer only, so every decoder paints the same pixels.
 
 ## Results
 
-Bytes, from `python bench/bench.py`, on 400x300 synthetic images. The first two
-columns are this package's own encoder. The file actually written is the smallest of
-".mahi" and "libjxl e9" (version 0.13).
+Total bytes, lower is better. `.mahi` is this package's own encoder without the libjxl
+fallback. Every lossless file was decoded and compared. From `bench/codecs.py`.
 
-| Image | no layer | .mahi | libjxl e9 |
+| | 4 photos | 11 real graphics | 15 synthetic |
 |---|--:|--:|--:|
-| tile map (pixel art) | 8315 | **1000** | 12045 |
-| antialiased text, 12 letters | 13394 | **1324** | 9692 |
-| page of text, 12 letters | 15588 | **2519** | 8398 |
-| dots in a grid | 1102 | **446** | 1197 |
-| overlapping flat shapes | 1616 | **1459** | 1547 |
-| smooth gradient | 404 | **404** | 7665 |
-| line plot | 1119 | **1119** | 1154 |
-| bar chart | 928 | 771 | **721** |
-| UI screen | 6283 | 4174 | **3930** |
-| flat shapes with 2% noise | 5018 | 4914 | **4567** |
-| antialiased shapes | 17884 | 17884 | **16894** |
-| transparent logo | 7002 | 7002 | **6605** |
-| photo-like | 184895 | 184895 | **182665** |
+| JPG quality 95 (**lossy**) | 329,847 | 304,038 | 594,098 |
+| PNG | 1,222,579 | 214,742 | 341,736 |
+| WebP lossless | 939,610 | 68,720 | 253,006 |
+| JPEG XL e7 | 921,106 | 93,042 | 284,243 |
+| JPEG XL e9 | 912,523 | 87,860 | 268,107 |
+| JPEG XL e10 | 907,501 | 71,462 | 246,983 |
+| **.mahi** | **903,468** | **61,010** | **225,817** |
 
-The text images use few letters, which flatters stamps. On 11 real PNG icons, logos,
-diagrams and screenshots with text, this encoder was smaller than libjxl e9 on 8, by up
-to 32%, and within 10% on the other 3.
+The photos are astronaut, coffee, chelsea and camera from scikit-image. The graphics are
+icons, logos, diagrams and screenshots with text. The synthetic images were used while
+developing the encoder, so they flatter it.
+
+Where it still loses: WebP is smaller on 5 of the 11 real graphics (by 1 to 5%) and on 3
+synthetic ones, most clearly the UI screen (2388 against 3472). JPEG XL e9 is smaller on
+one photo (camera, by 0.5%), and e10 on 5 of all 30 images.
 
 ## Limits and next steps
 
-* Shapes and stamps need a palette (at most 4096 colours).
-* Shapes with antialiased edges gain nothing: every edge pixel is its own colour.
-  Storing an edge blend per shape would help.
-* Letters repeat only if they have the same size, font and pixel position. Many renderers
-  place text at fractions of a pixel, which gives several versions of each letter.
-* Encoding takes roughly 1 to 20 seconds for images up to 750x500, and grows with size.
+* Encoding is slow: about 5 to 30 seconds for graphics up to 750x500, a minute or so for
+  a 512x512 photo. The other codecs are far faster.
+* Stamps and hard-edged shapes need a palette (at most 4096 colours).
+* Images with a few hundred colours, like the UI screen, pay for a large palette. WebP
+  copies whole colours instead.
+* Letters repeat only if they have the same size, font and pixel position.
 
 ## Development
 
 ```bash
 pip install -e ".[test]"
 python -m pytest -n 4 tests
-python bench/bench.py [your.png ...]
+python bench/bench.py [your.png ...]      # with and without layers
+python bench/codecs.py [your.png ...]     # against PNG, WebP, AVIF, JPEG XL, ...
 ```
 
 `mahi/shapes.py` holds the layer format and rasteriser, `mahi/shapefit.py` and
-`mahi/stampfit.py` the search, `mahi/encoder.py` the choice between candidates and
+`mahi/stampfit.py` the search, `mahi/smooth.py` and `mahi/smoothfit.py` the same for smooth
+shapes, `mahi/encoder.py` the choice between candidates and
 `mahi/libjxl.py` the fallback. The decoder modules come from pyjxl, whose README maps
 them to the libjxl sources. The tests check that libjxl decodes the standard `.jxl`
 output exactly.

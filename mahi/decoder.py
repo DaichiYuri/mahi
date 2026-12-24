@@ -30,6 +30,7 @@ from .modular.decode import GlobalTree, modular_decode
 from .modular.transforms import SHAPES
 from .modular.tree import decode_tree
 from .shapes import ShapeLayer
+from .smooth import SmoothLayer
 
 
 @dataclass
@@ -49,7 +50,8 @@ class JxlImage:
     float_samples: bool = False
     icc_encoded: bytes | None = None
     frames: list["JxlImage"] = field(default_factory=list)
-    shape_layer: ShapeLayer | None = None  # set by decode() when the file has one
+    shape_layer: ShapeLayer | None = None    # these two are set by decode()
+    smooth_layer: SmoothLayer | None = None
     extra_channel_types: list[int] = field(default_factory=list)  # 0 = alpha, 2 = spot, 4 = black
 
     def alpha_plane(self):
@@ -99,14 +101,18 @@ def decode(data: bytes, apply_orientation: bool = True) -> JxlImage:
     nc = 1 if meta.color_encoding.is_gray else 3
     has_alpha = any(ec.type == 0 for ec in meta.extra_channels)
     frames = []
-    shape_layer = None
+    shape_layer = smooth_layer = None
     refs: list[ReferenceFrame | None] = [None] * 4  # the four reference slots
     pos = br.byte_position()
     while True:
         fbr = BitReader(cs, pos)
         fh = FrameHeader.read(fbr, meta, xsize, ysize)
-        planes, patches, end, layer = _decode_frame(cs, fbr, fh, meta, refs, is_mahi)
-        shape_layer = shape_layer or layer
+        planes, patches, end, layers = _decode_frame(cs, fbr, fh, meta, refs, is_mahi)
+        for layer in layers:
+            if isinstance(layer, SmoothLayer):
+                smooth_layer = layer
+            else:
+                shape_layer = layer
         pos = end
         is_shown = fh.frame_type in (FRAME_REGULAR, FRAME_SKIP_PROGRESSIVE)
         visible = is_shown and (fh.is_last or fh.duration > 0)
@@ -151,7 +157,7 @@ def decode(data: bytes, apply_orientation: bool = True) -> JxlImage:
               for p in frames]
     first = images[0]
     first.frames = images
-    first.shape_layer = shape_layer
+    first.shape_layer, first.smooth_layer = shape_layer, smooth_layer
     return first
 
 
@@ -196,7 +202,7 @@ def _decode_frame(cs: bytes, br: BitReader, fh: FrameHeader, meta: ImageMetadata
                   is_mahi: bool = False):
     """Decode one frame's samples.
 
-    Returns ``(planes, patches, end, shape_layer)``: the integer planes as decoded
+    Returns ``(planes, patches, end, layers)``: the integer planes as decoded
     (colour then extra channels, frame-sized), the frame's
     :class:`PatchDictionary` or None, and the byte offset after the frame.
     """
@@ -281,15 +287,15 @@ def _decode_frame(cs: bytes, br: BitReader, fh: FrameHeader, meta: ImageMetadata
                           dim.group_dim, min_shift, max_shift,
                           dim.pass_group_stream_id(g, p), gtree)
 
-    layer = next((t.layer for t in global_header.transforms if t.id == SHAPES), None)
-    if layer is not None and not is_mahi:
+    layers = [t.layer for t in global_header.transforms if t.id == SHAPES]
+    if layers and not is_mahi:
         raise JxlError("invalid transform id")
 
     # ---- undo global transforms and convert ---------------------------------
     full.undo_transforms(global_header.wp_header)
     if len(full.channels) != nb_color + nb_extra:
         raise JxlError("channel count mismatch after undoing transforms")
-    return [ch.rows for ch in full.channels], patches, end, layer
+    return [ch.rows for ch in full.channels], patches, end, layers
 
 
 def _decode_group(br, full: ModularImage, first_ch: int, x0: int, y0: int, size: int,

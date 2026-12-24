@@ -17,11 +17,13 @@ from __future__ import annotations
 from ..bitstream import BitReader, BitWriter, JxlError
 from ..fields import Val, Bits, BitsOffset, read_u32, write_u32
 from ..shapes import ShapeLayer
+from ..smooth import SmoothLayer
 from .image import Channel, ModularImage
 from .predict import (WeightedPredictor, neighbors, predict_one, tdiv, ZERO, WEIGHTED)
 
 RCT, PALETTE, SQUEEZE = 0, 1, 2
-SHAPES = 3  # invalid in JPEG XL, used by .mahi: subtract a painted shape layer
+SHAPES = 3  # invalid in JPEG XL, used by .mahi: subtract a painted layer
+SMOOTH_MARK = 0x1F  # in place of value_bits: this is a smooth layer
 
 _BEGIN_C_DIST = (Bits(3), BitsOffset(6, 8), BitsOffset(10, 72), BitsOffset(13, 1096))
 
@@ -42,7 +44,7 @@ class Transform:
     def __init__(self, tid: int, begin_c: int = 0, rct_type: int = 6, num_c: int = 3,
                  nb_colors: int = 256, nb_deltas: int = 0, predictor: int = ZERO,
                  squeezes: list[SqueezeParams] | None = None,
-                 layer: ShapeLayer | None = None):
+                 layer: ShapeLayer | SmoothLayer | None = None):
         self.layer = layer
         self.id = tid
         self.begin_c = begin_c
@@ -59,7 +61,11 @@ class Transform:
         tid = read_u32(br, Val(RCT), Val(PALETTE), Val(SQUEEZE), Val(SHAPES))
         t = Transform(tid)
         if tid == SHAPES:
-            t.layer = ShapeLayer.read(br)
+            if br.peek(5) == SMOOTH_MARK:
+                br.consume(5)
+                t.layer = SmoothLayer.read(br)
+            else:
+                t.layer = ShapeLayer.read(br)
         if tid in (RCT, PALETTE):
             t.begin_c = read_u32(br, *_BEGIN_C_DIST)
         if tid == RCT:
@@ -100,6 +106,8 @@ class Transform:
                       BitsOffset(16, 1281))
             bw.write(4, self.predictor)
         elif self.id == SHAPES:
+            if isinstance(self.layer, SmoothLayer):
+                bw.write(5, SMOOTH_MARK)
             self.layer.write(bw)
         else:
             raise NotImplementedError("the encoder does not emit squeeze")
@@ -111,6 +119,8 @@ class Transform:
         elif self.id == PALETTE:
             _meta_palette(image, self.begin_c, self.begin_c + self.num_c - 1,
                           self.nb_colors, self.nb_deltas)
+        elif isinstance(self.layer, SmoothLayer):
+            smooth_channels(image, self.layer)
         elif self.id == SHAPES:
             shape_channel(image)
             if self.layer.stamps:
@@ -125,6 +135,8 @@ class Transform:
         elif self.id == PALETTE:
             inverse_palette(image, self.begin_c, self.nb_colors, self.nb_deltas,
                             self.predictor, wp_header)
+        elif isinstance(self.layer, SmoothLayer):
+            self.layer.add_to([c.rows for c in smooth_channels(image, self.layer)])
         elif self.id == SHAPES:
             target = shape_channel(image)
             if self.layer.stamps:
@@ -151,6 +163,14 @@ def shape_channel(image: ModularImage) -> Channel:
     if len(image.channels) != image.nb_meta_channels + 1:
         raise JxlError("a shape layer needs exactly one pixel channel")
     return image.channels[-1]
+
+
+def smooth_channels(image: ModularImage, layer: SmoothLayer) -> list[Channel]:
+    """The channels a smooth layer applies to: all of them, before other transforms."""
+    if image.nb_meta_channels or len(image.channels) != layer.num_channels:
+        raise JxlError("smooth layer does not match the image's channels")
+    _check_equal_channels(image, 0, len(image.channels) - 1)
+    return image.channels
 
 
 # ===================================================================== RCT

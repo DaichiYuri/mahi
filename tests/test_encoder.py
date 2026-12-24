@@ -82,7 +82,7 @@ def test_stamps_are_found_and_lossless(make):
     plain, data = mahi.encode(img, shapes=False, libjxl=False), mahi.encode(img, libjxl=False)
     out = mahi.decode(data)
     assert out.planes == img.planes
-    assert out.shape_layer.stamps and len(data) < 0.6 * len(plain)
+    assert out.shape_layer.stamps and len(data) < 0.9 * len(plain)  # plain has LZ77 copies
     rng = np.random.default_rng(2)
     for _ in range(40):  # damage must raise JxlError or decode to something, not crash
         bad = bytearray(data)
