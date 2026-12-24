@@ -10,15 +10,15 @@ The file it writes is a bare codestream:
     sections                      LfGlobal | LfGroups | HfGlobal | PassGroups
 
 LfGlobal holds the MA tree, the histograms and the global modular stream:
-the transform list (Palette or YCoCg RCT) and every channel that fits in
-one 256x256 group. Larger channels are split into 256x256 groups, each a
+the transform list (layers, Palette or RCT) and every channel that fits in
+one 1024x1024 group. Larger channels are split into such groups, each a
 small modular stream in its own PassGroup section, all sharing the global
 tree and histograms.
 
-A .mahi file may add a shape layer (see :mod:`mahi.shapes`) as the last
-transform, after the palette. The frame is then encoded without it and with the
-layer as it stood after each fitting round, and the smallest result is kept, so
-shapes can never make a file bigger.
+A .mahi file may add a smooth layer (:mod:`mahi.smooth`) as the first transform
+and a layer of stamps and shapes (:mod:`mahi.shapes`) as the last, after the
+palette. The frame is planned with and without them and the smallest result is
+kept. ARCHITECTURE.md explains the whole codec.
 """
 
 from __future__ import annotations

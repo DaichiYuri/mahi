@@ -26,6 +26,8 @@ Decoding needs only the standard library, except for repacked JPEGs (see below).
 
 ## How it works
 
+The short version. [ARCHITECTURE.md](ARCHITECTURE.md) explains every step, with pictures.
+
 ```
 pixels -> [smooth shapes] -> palette -> [stamps + shapes] -> MA tree -> LZ77 -> ANS / prefix
                           -> RCT     ----------------------> MA tree -> LZ77 -> ANS / prefix
@@ -134,8 +136,8 @@ previous one. The pictures are stacked in a sheet, an extra meta channel at inde
 holding pixel value + 1, with 0 for transparent.
 
 A repacked JPEG is `FF 4A` followed by a JPEG XL container with JPEG reconstruction data.
- Rasterising is integer
-only (`mahi/shapes.py`), so every decoder paints the same pixels.
+
+Rasterising is integer only, so every decoder paints the same pixels.
 
 ## Results
 
