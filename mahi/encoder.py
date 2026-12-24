@@ -50,7 +50,7 @@ MAX_PLACES = 60000
 FINALISTS = 3
 GLYPH_CORES = (0.0, 0.35, 0.6)  # contrast that separates touching letters, tried in turn
 REORDER_WITHIN = 1.3  # try other palette orders for plans this close to the best
-GRAPHICS_WIN = 0.85  # coded as graphics, this much below the quick look: nothing else is tried
+GRAPHICS_WIN = 0.7   # coded as graphics, this much below a quick look at the rest: nothing else is tried
 MIXING_WINS = 0.95   # either kind of context mixing: skip the full search
 REFINE_WITHIN = 1.05  # polish the plans that are this close to the best
 WP_TRIED = (2, 4)  # weighted predictor settings (WP_MODES) besides the default; 1 and 3 add 0.03%
@@ -93,7 +93,7 @@ def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
     ``shapes`` None keeps the shape layer only if it makes the file smaller,
     False never tries it, and True keeps it even if it is bigger.
     ``jxl`` writes a standard JPEG XL file, which cannot hold shapes.
-    ``mixing`` None also tries context mixing (mixing.py for graphics, photo.py) and keeps
+    ``mixing`` None also tries context mixing (graphics.py and photo.py) and keeps
     the smallest file, True uses nothing else, and False never does. It is slow to decode.
     By default it is skipped at effort 1 and when ``palette`` or ``shapes`` is forced.
     """

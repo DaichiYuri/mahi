@@ -3,8 +3,8 @@
     python bench/corpus.py FOLDER OUT.csv [--jobs 5] [--no-mahi]
 
 Rows are written as they finish, and images already in OUT.csv are skipped, so a run
-can be stopped and continued. Every .mahi file is decoded and compared. ../mahi-corpus/
-scripts/build.py makes the folders used in the README.
+can be stopped and continued. Every .mahi file is decoded and compared. "seconds" is the
+time to encode. ../mahi-corpus/scripts/build.py makes the folders used in the README.
 """
 
 import argparse
@@ -52,8 +52,10 @@ def run(path, with_mahi):
         t = time.time()
         data = mahi.encode(img, libjxl=False)
         row["seconds"] = round(time.time() - t, 1)
+        t = time.time()
         if mahi.decode(data).planes != img.planes:
             raise AssertionError(f"{path}: .mahi is not lossless")
+        row["decode seconds"] = round(time.time() - t, 1)
         row[".mahi"] = len(data)
     return row
 
@@ -65,7 +67,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=5)
     ap.add_argument("--no-mahi", action="store_true")
     args = ap.parse_args()
-    fields = ["image", "width", "height", "JPG q95", *CODECS, ".mahi", "seconds"]
+    fields = ["image", "width", "height", "JPG q95", *CODECS, ".mahi", "seconds", "decode seconds"]
     done = set()
     if os.path.exists(args.out):
         with open(args.out, newline="") as f:

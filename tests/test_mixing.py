@@ -11,7 +11,8 @@ import mahi  # noqa: E402
 from mahi.__main__ import main  # noqa: E402
 from mahi.encoder import encode_with_info  # noqa: E402
 from mahi.imageio import write_image  # noqa: E402
-from mahi.mixing import GRAPHICS, PHOTO, decode_colors, encode_colors, worth_mixing, write_mixed  # noqa: E402
+from mahi.graphics import decode_colors, encode_colors  # noqa: E402
+from mahi.mixing import GRAPHICS, PHOTO, worth_mixing, write_mixed  # noqa: E402
 from mahi.photo import decode_planes, encode_planes  # noqa: E402
 
 
@@ -85,9 +86,9 @@ def test_encoder_keeps_the_smaller_file(monkeypatch):
 
 def test_what_is_worth_trying():
     rnd = random.Random(3)
-    noise = [[[rnd.randrange(256) for _ in range(50)] for _ in range(50)] for _ in range(3)]
-    assert not worth_mixing(mahi.JxlImage(50, 50, noise, 8, 3, False))
-    assert worth_mixing(_image(50, 50, 3, 1))
+    noise = [[[rnd.randrange(256) for _ in range(120)] for _ in range(120)] for _ in range(3)]
+    assert not worth_mixing(mahi.JxlImage(120, 120, noise, 8, 3, False))
+    assert worth_mixing(_image(50, 50, 3, 1)) and worth_mixing(_image(120, 120, 3, 0))
     deep = mahi.JxlImage(2, 1, [[[0, 1000]]], 16, 1, False)
     assert not worth_mixing(deep)
     with pytest.raises(ValueError):
@@ -121,6 +122,25 @@ def test_a_clear_win_skips_the_search(monkeypatch):
     monkeypatch.setattr(encoder, "MIXING_WINS", 0)
     mahi.encode(img, libjxl=False)
     assert 2 in efforts
+
+
+def test_files_of_the_test_version_are_refused():
+    data = write_mixed(_image(9, 9, 3, 0))
+    with pytest.raises(mahi.JxlError, match="test version"):
+        mahi.decode(data[:2] + bytes([data[2] & 15]) + data[3:])
+
+
+@pytest.mark.parametrize("w,h", [(1, 40), (40, 1), (3, 30), (64, 20)])
+def test_stretches(w, h):
+    """Repeated rows and tiles, that break at various places."""
+    rnd = random.Random(w)
+    row = [rnd.randrange(5) * 0x112233 for _ in range(w)]
+    colors = [row[x] for y in range(h) for x in range(w)]
+    for _ in range(6):
+        colors[rnd.randrange(w * h)] = rnd.randrange(1 << 24)
+    tiles = [row[(x % 8 + y % 5) % w] for y in range(h) for x in range(w)]
+    for c in (colors, tiles, [7] * (w * h)):
+        assert decode_colors(encode_colors(c, w, h, 3), w, h, 3) == c
 
 
 @pytest.mark.parametrize("w,h", [(1, 1), (1, 9), (9, 1), (2, 5), (40, 3), (30, 25)])

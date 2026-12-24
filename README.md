@@ -10,6 +10,10 @@ codestream with one addition, a layer painted before the pixels are coded:
 Whatever the layer gets wrong stays in the normal pixel stream, so decoding is
 always exact.
 
+Most images are now smaller with a second kind of `.mahi` file, coded by **context mixing**:
+every bit is predicted from many statistics that encoder and decoder learn alike. The
+encoder tries both kinds and keeps the smaller file.
+
 It is built on [pyjxl](https://github.com/DaichiYuri/pyjxl), a pure-Python port of
 libjxl's lossless mode. It is a research codec and slow.
 
@@ -22,7 +26,9 @@ mahi info   photo.mahi             # header, shapes and stamps
 mahi encode photo.png photo.jxl    # standard JPEG XL, no shapes or stamps
 ```
 
-Decoding needs only the standard library, except for repacked JPEGs (see below).
+Decoding needs only the standard library, except that photos coded by context mixing need
+NumPy and repacked JPEGs need `imagecodecs` (see below). Context-mixed files take about as
+long to decode as to encode. `--no-mixing` avoids them.
 
 ## How it works
 
@@ -135,6 +141,19 @@ then per placement the stamp, the change of its bottom edge, and the gap after t
 previous one. The pictures are stacked in a sheet, an extra meta channel at index 0
 holding pixel value + 1, with 0 for transparent.
 
+A file coded by context mixing has its own simple format:
+
+| Bytes | Content |
+|---|---|
+| 2 | signature `FF 4E` |
+| 1 | high 4 bits: 1 photo coder, 2 graphics coder; then flags: 1 RGB, 2 has alpha, 4 all pixels grey, 8 alpha 255 everywhere |
+| 1 to 4 each | width-1 and height-1, 7 bits per byte, lowest first |
+| ... | the coded pixels, without channels that the flags imply |
+| 4 | CRC-32 of the decoded planes, big-endian |
+
+It holds 8-bit images only. The coded pixels are defined by `mahi/graphics.py` and
+`mahi/photo.py`, which use integer arithmetic only.
+
 A repacked JPEG is `FF 4A` followed by a JPEG XL container with JPEG reconstruction data.
 
 Rasterising is integer only, so every decoder paints the same pixels.
@@ -182,7 +201,8 @@ python bench/codecs.py [your.png ...]     # against PNG, WebP, AVIF, JPEG XL, ..
 
 `mahi/shapes.py` holds the layer format and rasteriser, `mahi/shapefit.py` and
 `mahi/stampfit.py` the search, `mahi/smooth.py` and `mahi/smoothfit.py` the same for smooth
-shapes, `mahi/encoder.py` the choice between candidates and
+shapes, `mahi/graphics.py` and `mahi/photo.py` the two context-mixing coders,
+`mahi/mixing.py` their file format, `mahi/encoder.py` the choice between candidates and
 `mahi/libjxl.py` the fallback. The decoder modules come from pyjxl, whose README maps
 them to the libjxl sources. The tests check that libjxl decodes the standard `.jxl`
 output exactly.
