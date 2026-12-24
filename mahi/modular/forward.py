@@ -67,5 +67,65 @@ def forward_palette(planes: list[np.ndarray], max_colors: int):
     return t, EncChannel(colors[:, order], -1, -1), rank[inverse].reshape(key.shape)
 
 
+def palette_orders(colors: np.ndarray, index: np.ndarray):
+    """Other orders for the palette ``colors`` (channels, entries), as arrays of old positions.
+
+    Which is best depends on the image: neighbouring numbers should look alike for
+    prediction and occur side by side, and the palette itself should be cheap to store.
+    """
+    n = colors.shape[1]
+    count = np.bincount(index.ravel(), minlength=n)
+    yield "channels", np.lexsort(colors[::-1])
+    yield "tour", _color_tour(colors.T, int(count.argmax()))
+    yield "neighbours", _neighbour_order(index, n)
+
+
+def _color_tour(colors: np.ndarray, start: int) -> np.ndarray:
+    """Always go to the nearest colour that is left."""
+    left = colors.astype(np.int64)
+    at = np.arange(len(left))
+    here = start
+    order = []
+    while True:
+        order.append(at[here])
+        color = left[here]
+        left, at = np.delete(left, here, axis=0), np.delete(at, here)
+        if not len(at):
+            return np.array(order)
+        here = int(np.abs(left - color).sum(1).argmin())
+
+
+def _neighbour_order(index: np.ndarray, n: int) -> np.ndarray:
+    """Colours that touch get nearby numbers (after Zeng, Li and Lei, 2000).
+
+    Colours are added one by one, the one that touches the placed ones most, at
+    the end of the row where its neighbours are.
+    """
+    touch = np.zeros((n, n), dtype=np.float32)
+    for a, b in ((index[:, 1:], index[:, :-1]), (index[1:], index[:-1])):
+        pairs, times = np.unique(a.ravel() * n + b.ravel(), return_counts=True)
+        np.add.at(touch, (pairs // n, pairs % n), times)
+    touch += touch.T
+    np.fill_diagonal(touch, 0)
+    row = np.empty(2 * n + 1, dtype=np.int64)
+    lo = hi = n
+    row[n] = touch.sum(1).argmax()
+    score = touch[row[n]].copy()
+    score[row[n]] = -1
+    for _ in range(n - 1):
+        new = int(score.argmax())
+        m = hi - lo + 1
+        lean = touch[new, row[lo:hi + 1]] @ (m - 1 - 2 * np.arange(m))
+        if lean > 0:
+            lo -= 1
+            row[lo] = new
+        else:
+            hi += 1
+            row[hi] = new
+        score += touch[new]
+        score[row[lo:hi + 1]] = -1
+    return row[lo:hi + 1].copy()
+
+
 def rct_transform(rct_type: int) -> Transform:
     return Transform(RCT, begin_c=0, rct_type=rct_type)

@@ -262,6 +262,15 @@ class ShapeLayer:
         self.value_bits = value_bits
         self.coord_bits = coord_bits
 
+    def renumbered(self, rank: list[int]) -> "ShapeLayer":
+        """The same layer after pixel value v became ``rank[v]``."""
+        stamps = self.stamps and Stamps(self.stamps.sizes, self.stamps.places,
+                                        [[v and rank[v - 1] + 1 for v in row] for row in self.stamps.sheet])
+        background = rank[self.background]
+        shapes = [Shape(s.kind, rank[s.value], s.params) for s in self.shapes]
+        bits = max([1, background.bit_length()] + [s.value.bit_length() for s in shapes])
+        return ShapeLayer(background, shapes, bits, self.coord_bits, stamps)
+
     # -------------------------------------------------------------- painting
     def paint(self, width: int, height: int) -> list[list[int]]:
         rows = [[self.background] * width for _ in range(height)]
