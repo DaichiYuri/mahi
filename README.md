@@ -146,13 +146,13 @@ A file coded by context mixing has its own simple format:
 | Bytes | Content |
 |---|---|
 | 2 | signature `FF 4E` |
-| 1 | high 4 bits: 1 photo coder, 3 graphics coder (2: its earlier version, still read); then flags: 1 RGB, 2 has alpha, 4 all pixels grey, 8 alpha 255 everywhere |
+| 1 | high 4 bits: 4 photo coder, 3 graphics coder (1 and 2: their earlier versions, still read); then flags: 1 RGB, 2 has alpha, 4 all pixels grey, 8 alpha 255 everywhere |
 | 1 to 4 each | width-1 and height-1, 7 bits per byte, lowest first |
 | ... | the coded pixels, without channels that the flags imply |
 | 4 | CRC-32 of the decoded planes, big-endian |
 
 It holds 8-bit images only. The coded pixels are defined by `mahi/graphics.py` and
-`mahi/photo.py`, which use integer arithmetic only.
+`mahi/photo.py`, whose arithmetic is exact, so it gives the same results on every machine.
 
 A repacked JPEG is `FF 4A` followed by a JPEG XL container with JPEG reconstruction data.
 

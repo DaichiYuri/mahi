@@ -12,8 +12,8 @@ import mahi  # noqa: E402
 from mahi.__main__ import main  # noqa: E402
 from mahi.encoder import encode_with_info  # noqa: E402
 from mahi.imageio import write_image  # noqa: E402
-from mahi.graphics import _minus, _plus, decode_colors, encode_colors  # noqa: E402
-from mahi.mixing import GRAPHICS, GRAPHICS2, PHOTO, worth_mixing, write_mixed  # noqa: E402
+from mahi.graphics import _Lanes, _minus, _plus, decode_colors, encode_colors  # noqa: E402
+from mahi.mixing import GRAPHICS, GRAPHICS2, PHOTO, PHOTO1, worth_mixing, write_mixed  # noqa: E402
 from mahi.photo import decode_planes, encode_planes  # noqa: E402
 
 
@@ -142,6 +142,37 @@ def test_files_of_the_earlier_graphics_coder(channels, crc):
         mahi.decode(data[:2] + bytes([data[2] + 16]) + data[3:])  # read by today's coder
 
 
+@pytest.mark.parametrize("channels,crc", [(1, 3796532522), (2, 1690936772), (3, 1853538610), (4, 2863203831)])
+def test_files_of_the_earlier_photo_coder(channels, crc, tmp_path, capsys):
+    path = os.path.join(os.path.dirname(__file__), "data", f"photo1_{channels}.mahi")
+    with open(path, "rb") as f:
+        data = f.read()
+    img = mahi.decode(data)
+    assert data[2] >> 4 == PHOTO1 and (img.width, img.height, len(img.planes)) == (20, 12, channels)
+    assert zlib.crc32(b"".join(bytes(row) for p in img.planes for row in p)) == crc
+    # Only the order of the coded bits differs, so the size is the same up to a few bytes.
+    new = write_mixed(img, method=PHOTO)
+    assert new[2] >> 4 == PHOTO and mahi.decode(new).planes == img.planes and abs(len(new) - len(data)) < 4
+    if channels > 1:
+        with pytest.raises(mahi.JxlError):
+            mahi.decode(data[:2] + new[2:3] + data[3:])  # read in the wrong order
+    assert main(["info", path]) == 0 and "photos" in capsys.readouterr().out
+
+
+def test_weights_learn_like_single_numbers():
+    rnd = random.Random(6)
+    lanes = _Lanes(9)
+    numbers = [rnd.randint(-40000, 40000) for _ in range(9)]
+    weights = [numbers, 0, lanes.pack(numbers)]
+    for i in range(300):
+        most = 22713 if i % 2 else 3
+        x = [rnd.choice((-most, 0, most, rnd.randint(-most, most))) for _ in range(9)]
+        rate = rnd.choice((-1, 1)) * rnd.randint(900, 65535) * rnd.randint(250, 1000)
+        numbers = [w + ((v * rate + (1 << 24)) >> 25) for w, v in zip(numbers, x)]
+        lanes.learn(weights, lanes.pack(x), rate)
+        assert list(weights[0]) == numbers and weights[2] == lanes.pack(numbers)
+
+
 @pytest.mark.parametrize("channels", [1, 3, 4])
 def test_smooth_colors_roundtrip(channels):
     """Gradients fill the histograms, wrap around at 0 and 255, and make them halve."""
@@ -182,7 +213,8 @@ def test_photo_sizes(w, h):
               for c in range(3)]
     noise = [[[rnd.choice((0, 255, rnd.randrange(256))) for _ in range(w)] for _ in range(h)] for _ in range(3)]
     for planes in (smooth, noise):
-        assert decode_planes(encode_planes(planes), w, h, 3) == planes
+        for together in (True, False):
+            assert decode_planes(encode_planes(planes, together=together), w, h, 3, together) == planes
 
 
 def test_photos_are_coded_as_photos(tmp_path, capsys):

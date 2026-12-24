@@ -22,9 +22,16 @@ from __future__ import annotations
 from array import array
 from functools import lru_cache
 from operator import mul
+from struct import Struct
 
 from .bitstream import JxlError
-from .mixing import LIMIT, M64, TooLong, _mix, _tables
+from .mixing import GOLDEN, LIMIT, M64, TooLong, _mix, _tables
+
+try:
+    from math import sumprod as _dot  # since Python 3.12, several times faster
+except ImportError:
+    def _dot(a, b):
+        return sum(map(mul, a, b))
 
 RATE, EARLY_RATE = 250, 12000  # learning rates of the weights
 SMALL_ERROR = 900      # weights do not change for errors below this, of 65536
@@ -130,6 +137,28 @@ def _largest(d: int) -> int:
     return _bucket(max(min(v, 256 - v) for v in d.to_bytes(4, "big")))
 
 
+class _Lanes:
+    """Learning for ``n`` weights at once: 64 bits of one large integer for each."""
+
+    def __init__(self, n: int):
+        ones = sum(1 << 64 * i for i in range(n))
+        self.size, self.struct = 8 * n, Struct(f"<{n}q")
+        self.signs = ones << 63
+        self.round = ones * ((1 << 62) + (1 << 24))  # makes all lanes positive, and rounds
+        self.mask = ones * ((1 << 39) - 1)
+        self.excess = ones << 37                     # what is left of 1 << 62 after the shift
+
+    def pack(self, values) -> int:
+        """The sum of values[i] << 64 * i."""
+        return (int.from_bytes(self.struct.pack(*values), "little") ^ self.signs) - self.signs
+
+    def learn(self, weights: list, inputs: int, rate: int) -> None:
+        """Add inputs * rate / 2**25 to ``weights``: (the numbers, how often used, packed)."""
+        new = weights[2] + ((inputs * rate + self.round >> 25) & self.mask) - self.excess
+        weights[2] = new
+        weights[0] = self.struct.unpack((new + self.signs ^ self.signs).to_bytes(self.size, "little"))
+
+
 class _Coder:
     """Binary arithmetic coder plus the mixed prediction of each bit."""
 
@@ -139,10 +168,13 @@ class _Coder:
         while bits < 22 and (1 << bits) < pixels * 32:
             bits += 1
         self.shift = 64 - bits
+        # Statistics: a probability of 22 bits, then 8 bits that count how often it was used.
+        # One number is faster than two, and up to 30 bits are faster than more.
         self.p = array("I", [1 << 21]) * (1 << bits)
-        self.check = array("H", [0]) * (1 << bits)
         self.count = bytearray(1 << bits)
-        self.sets1, self.sets2, self.sets3 = {}, {}, {}  # number -> [weights, how often used]
+        self.check = array("H", [0]) * (1 << bits)
+        self.lanes = [_Lanes(len(w)) for w in start]
+        self.sets1, self.sets2, self.sets3 = {}, {}, {}  # number -> [weights, how often used, packed weights]
         self.curves = {}
         self.data = data
         self.out = bytearray()
@@ -151,13 +183,16 @@ class _Coder:
         self.x = int.from_bytes((data[:4] + bytes(4))[:4], "big") if data is not None else 0
         self.logit, self.squash, self.rates, _ = _tables()
 
+    def _new_set(self, kind: int) -> list:
+        return [self.start[kind], 0, self.lanes[kind].pack(self.start[kind])]
+
     def code(self, bit, contexts, kind: int, set1: int, set2: int, more=(), set3: int = -1) -> int:
         """Encode ``bit``, or decode and return it.
 
         ``contexts``: one hash each. ``more``: further predictions, as logits.
         """
         logit, squash, rates = self.logit, self.squash, self.rates
-        P, check, count, shift = self.p, self.check, self.count, self.shift
+        P, count, check, shift = self.p, self.count, self.check, self.shift
         slots, x = [], []
         for h in contexts:
             a = h >> shift
@@ -171,27 +206,27 @@ class _Coder:
                     P[a] = 1 << 21
                     count[a] = 0
             slots.append(a)
-            x.append(logit[P[a] >> 6] if count[a] else 0)
+            x.append(logit[P[a] >> 6])
         x += more
         x.append(614)
         s1, s2 = self.sets1.get(set1), self.sets2.get(set2)
         if s1 is None:
-            s1 = self.sets1[set1] = [list(self.start[kind]), 0]
+            s1 = self.sets1[set1] = self._new_set(kind)
             self.curves[set1] = [squash[max(-LIMIT, min(LIMIT, (j - 16) * 1536)) + LIMIT] for j in range(33)]
         if s2 is None:
-            s2 = self.sets2[set2] = [list(self.start[kind]), 0]
-        w1, n1 = s1
-        w2, n2 = s2
-        d = sum(map(mul, w1, x)) >> 16
-        e = sum(map(mul, w2, x)) >> 16
+            s2 = self.sets2[set2] = self._new_set(kind)
+        w1, n1, _ = s1
+        w2, n2, _ = s2
+        d = _dot(w1, x) >> 16
+        e = _dot(w2, x) >> 16
         if set3 < 0:
             t = (d + e) >> 1
         else:
             s3 = self.sets3.get(set3)
             if s3 is None:
-                s3 = self.sets3[set3] = [list(self.start[kind]), 0]
-            w3, n3 = s3
-            t = sum(map(mul, w3, x)) >> 16
+                s3 = self.sets3[set3] = self._new_set(kind)
+            w3, n3, _ = s3
+            t = _dot(w3, x) >> 16
             p3 = squash[(-LIMIT if t < -LIMIT else LIMIT if t > LIMIT else t) + LIMIT]
             t = (d + e + t) // 3
         t = -LIMIT if t < -LIMIT else LIMIT if t > LIMIT else t
@@ -222,6 +257,7 @@ class _Coder:
             self.hi = (self.hi << 8 | 255) & 0xFFFFFFFF
 
         goal = 65536 if bit else 0
+        lanes, packed = self.lanes[kind], 0
         if n1 < 4000:
             s1[1] = n1 + 1
         if n2 < 4000:
@@ -229,18 +265,21 @@ class _Coder:
         e = goal - p1
         if not -SMALL_ERROR <= e <= SMALL_ERROR:
             e *= RATE + EARLY_RATE // (16 + n1)
-            s1[0] = [w + ((v * e + 16777216) >> 25) for w, v in zip(w1, x)]
+            packed = packed or lanes.pack(x)
+            lanes.learn(s1, packed, e)
         e = goal - p2
         if not -SMALL_ERROR <= e <= SMALL_ERROR:
             e *= RATE + EARLY_RATE // (16 + n2)
-            s2[0] = [w + ((v * e + 16777216) >> 25) for w, v in zip(w2, x)]
+            packed = packed or lanes.pack(x)
+            lanes.learn(s2, packed, e)
         if set3 >= 0:
             if n3 < 4000:
                 s3[1] = n3 + 1
             e = goal - p3
             if not -SMALL_ERROR <= e <= SMALL_ERROR:
                 e *= RATE + EARLY_RATE // (16 + n3)
-                s3[0] = [w + ((v * e + 16777216) >> 25) for w, v in zip(w3, x)]
+                packed = packed or lanes.pack(x)
+                lanes.learn(s3, packed, e)
         if bit:
             curve[j] += (65535 - curve[j]) * (1024 - f) // 51200
             curve[j + 1] += (65535 - curve[j + 1]) * f // 51200
@@ -250,7 +289,8 @@ class _Coder:
             curve[j + 1] -= curve[j + 1] * f // 51200
         for a in slots:
             n = count[a]
-            P[a] += ((goal - P[a]) * rates[n]) >> 16
+            v = P[a]
+            P[a] = v + ((goal - v) * rates[n] >> 16)
             if n < MAX_COUNT:
                 count[a] = n + 1
         return 1 if bit else 0
@@ -546,13 +586,15 @@ class _Model:
                     v2, w2, n2 = [c >> last2 & 255 for c in (got, W, N)]
                     formulas += v2 + w - w2, v2 + n - n2, v2 + w + n - nw - w2 - n2 + (NW >> last2 & 255)
             spread = _bucket(max(w, n, nw, ne) - min(w, n, nw, ne))
-            errors = []
+            errors, counts = [], []
             for i, e in enumerate(formulas):
                 k = (o * 32 + i) * 10 + spread
                 h = self.errors.get(k)
                 if h is None:
                     h = self.errors[k] = [0] * 513  # 256 counts, the same again, and their sum
-                errors.append((h, e & 255))
+                e &= 255
+                errors.append((h, e))
+                counts.append(h[256 - e:512 - e])  # by value instead of by error
             totals = [h[512] for h, _ in errors]
             slopes = (w > n) | (w > nw) << 1 | (n > nw) << 2 | (n > ne) << 3 | (w > ww) << 4 | (n > nn) << 5
             guesses = w, n, gradient, moved
@@ -566,25 +608,17 @@ class _Model:
                     if right[i]:
                         summary |= (1 + (guesses[i] >> b & 1)) << 2 * i
                 middle = (node << (b + 1) & 255) + (1 << b)
-                contexts = [_mix(k, node) for k in exact]
+                contexts = [(h := (k ^ node) * GOLDEN & M64) ^ h >> 29 for k in exact]  # _mix, but faster
                 contexts.append(_small(8100, place, summary))
                 for i, (k, e) in enumerate(fits):
                     contexts.append(_small(k, place, fit[i] * 2 + (e >> b & 1)))
                 for k, e in fars:
                     contexts.append(_small(k, place, _distance(e - middle)))
                 # How often was the value so far off that the bit is 1? Only values with the known bits count.
-                half = 1 << b
-                start = node << (b + 1) & 255
-                above, more = [], []
-                for (h, e), total in zip(errors, totals):
-                    if total:
-                        i = (start - e & 255) + half
-                        n1 = sum(h[i:i + half])
-                        above.append(n1)
-                        more.append(logit[(n1 + 1 << 16) // (total + 2)])
-                    else:
-                        above.append(0)
-                        more.append(0)
+                start = middle
+                end = middle + (1 << b)
+                above = [sum(c[start:end]) for c in counts] if b else [c[start] for c in counts]
+                more = [logit[(i + 1 << 16) // (j + 2)] for i, j in zip(above, totals)]
                 part = 0 if b == 7 else 1 if b == 6 else 2 if b > 2 else 3
                 bit = code(None if v is None else v >> (sh + b) & 1, contexts, (FIRST, SECOND, LATER, LATER)[o],
                            32 + place, 2000 + slopes * 16 + o * 4 + part, more)

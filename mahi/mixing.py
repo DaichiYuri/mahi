@@ -8,8 +8,9 @@ long as encoding.
 A file is::
 
     FF 4E       signature
-    1 byte      high 4 bits: 1 coded by photo.py, 3 by graphics.py (2: by its earlier version,
-                which graphics2.py reads; 0: an early test);
+    1 byte      high 4 bits: 4 coded by photo.py (1: the same with one plane after the
+                other), 3 by graphics.py (2: by its earlier version, which graphics2.py
+                reads; 0: an early test);
                 then flags: 1 RGB, 2 has alpha, 4 all pixels are grey, 8 alpha is 255 everywhere
     varint x 2  width - 1 and height - 1, 7 bits per byte, lowest first
     ...         the coded pixels, without channels that the flags imply
@@ -36,7 +37,7 @@ MAX_NEW = 0.5          # nor if more of the pixels than this differ from all the
 MAX_SAMPLES = 3_000_000  # try photo.py on at most so many, about three minutes
 MAX_WORK = 4_000_000   # nor with more yes/no questions; this many take about two minutes
 RGB, ALPHA, GREY, OPAQUE = 1, 2, 4, 8
-PHOTO, GRAPHICS2, GRAPHICS = 1, 2, 3
+PHOTO1, GRAPHICS2, GRAPHICS, PHOTO = 1, 2, 3, 4  # 1 and 2 are only read
 
 
 @lru_cache(None)
@@ -103,7 +104,7 @@ def read_mixed(data: bytes) -> JxlImage:
     method = flags >> 4
     if method == 0:
         raise JxlError("this .mahi file was made by a test version of mahi; please encode the image again")
-    if method not in (PHOTO, GRAPHICS2, GRAPHICS):
+    if method not in (PHOTO1, GRAPHICS2, GRAPHICS, PHOTO):
         raise JxlError("this .mahi file needs a newer version of mahi")
     w, pos = _read_varint(data, 3)
     h, pos = _read_varint(data, pos)
@@ -112,9 +113,9 @@ def read_mixed(data: bytes) -> JxlImage:
         raise JxlError("invalid .mahi header")
     colored = 3 if flags & RGB and not flags & GREY else 1
     stored = colored + (flags & (ALPHA | OPAQUE) == ALPHA)
-    if method == PHOTO:
+    if method in (PHOTO1, PHOTO):
         from .photo import decode_planes
-        planes = decode_planes(data[pos:-4], w, h, stored)
+        planes = decode_planes(data[pos:-4], w, h, stored, together=method == PHOTO)
     else:
         if method == GRAPHICS:
             from .graphics import decode_colors
