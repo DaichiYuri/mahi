@@ -11,10 +11,10 @@ All arithmetic is integer, so files decode alike on every machine.
 A file is::
 
     FF 4E       signature
-    1 byte      version (high 4 bits, now 0), then flags: 1 RGB, 2 has alpha,
-                4 all pixels are grey, 8 alpha is 255 everywhere
+    1 byte      high 4 bits: 0 coded as graphics (this file), 1 as a photo (photo.py);
+                then flags: 1 RGB, 2 has alpha, 4 all pixels are grey, 8 alpha is 255 everywhere
     varint x 2  width - 1 and height - 1, 7 bits per byte, lowest first
-    ...         the coded colours, without channels that the flags imply
+    ...         the coded pixels, without channels that the flags imply
     4 bytes     CRC-32 of the decoded planes, big-endian
 """
 
@@ -39,9 +39,12 @@ MAX_CANDIDATES = 3
 MATCH_BITS = 16
 MAX_PIXELS = 1 << 24   # a damaged header must not ask for more
 MAX_COLORS = 0.2       # more distinct colours per pixel than this: hardly ever worth trying
+MAX_NEW = 0.5          # nor if more of the pixels differ from all their neighbours
+MAX_SAMPLES = 3_000_000  # try photo.py on at most so many, about three minutes
 MAX_WORK = 2_000_000   # yes/no questions; this many take about two minutes, also to decode
 MAX_KNOWN = 20_000     # surroundings remembered, to limit memory
 RGB, ALPHA, GREY, OPAQUE = 1, 2, 4, 8
+GRAPHICS, PHOTO = 0, 1
 ORDERS = {1: (0,), 2: (1, 0), 3: (1, 0, 2), 4: (3, 1, 0, 2)}  # alpha first, then green
 
 
@@ -195,19 +198,23 @@ class _Coder:
         return 1 if bit else 0
 
 
-class _TooLong(Exception):
+class TooLong(Exception):
     pass
 
 
-def write_mixed(image: JxlImage, below: float = float("inf")) -> bytes | None:
-    """The file for ``image``, or None if it would not be shorter than ``below`` bytes."""
+def write_mixed(image: JxlImage, below: float = float("inf"), method: int = GRAPHICS) -> bytes | None:
+    """The file for ``image``, coded as graphics or as a photo, or None if it would not be shorter than ``below`` bytes."""
     if not can_mix(image):
         raise ValueError("context mixing needs 8-bit grey or RGB, optionally with alpha, up to 2**24 pixels")
     flags, planes = _simplify(image)
-    head = MIXED_SIGNATURE + bytes([flags]) + _varint(image.width - 1) + _varint(image.height - 1)
+    head = MIXED_SIGNATURE + bytes([method << 4 | flags]) + _varint(image.width - 1) + _varint(image.height - 1)
     try:
-        body = encode_colors(_pack(planes), image.width, image.height, len(planes), below - len(head) - 4)
-    except _TooLong:
+        if method == PHOTO:
+            from .photo import encode_planes  # needs numpy
+            body = encode_planes(planes, below - len(head) - 4)
+        else:
+            body = encode_colors(_pack(planes), image.width, image.height, len(planes), below - len(head) - 4)
+    except TooLong:
         return None
     data = head + body + _checksum(image.planes)
     return data if len(data) < below else None
@@ -218,7 +225,8 @@ def read_mixed(data: bytes) -> JxlImage:
     if len(data) < 10 or data[:2] != MIXED_SIGNATURE:
         raise JxlError("truncated .mahi file")
     flags = data[2]
-    if flags >> 4:
+    method = flags >> 4
+    if method not in (GRAPHICS, PHOTO):
         raise JxlError("this .mahi file needs a newer version of mahi")
     w, pos = _read_varint(data, 3)
     h, pos = _read_varint(data, pos)
@@ -227,8 +235,12 @@ def read_mixed(data: bytes) -> JxlImage:
         raise JxlError("invalid .mahi header")
     colored = 3 if flags & RGB and not flags & GREY else 1
     stored = colored + (flags & (ALPHA | OPAQUE) == ALPHA)
-    colors = decode_colors(data[pos:-4], w, h, stored)
-    planes = [[[v >> 8 * c & 255 for v in colors[y * w:y * w + w]] for y in range(h)] for c in range(stored)]
+    if method == PHOTO:
+        from .photo import decode_planes
+        planes = decode_planes(data[pos:-4], w, h, stored)
+    else:
+        colors = decode_colors(data[pos:-4], w, h, stored)
+        planes = [[[v >> 8 * c & 255 for v in colors[y * w:y * w + w]] for y in range(h)] for c in range(stored)]
     alpha = planes[colored:]
     color = planes[:colored]
     if flags & GREY:
@@ -253,6 +265,10 @@ def few_colors(image: JxlImage) -> bool:
     return len(colors) <= max(MAX_COLORS * image.width * image.height, 256)
 
 
+def worth_as_photo(image: JxlImage) -> bool:
+    return can_mix(image) and image.width * image.height * len(_simplify(image)[1]) <= MAX_SAMPLES
+
+
 def worth_mixing(image: JxlImage) -> bool:
     """A quick guess whether context mixing may win in reasonable time."""
     if not can_mix(image) or image.width * image.height > MAX_WORK or not few_colors(image):
@@ -261,6 +277,8 @@ def worth_mixing(image: JxlImage) -> bool:
     w, colors = image.width, _pack(planes)
     new = sum(v != left and v != up and v != before and v != after for v, left, up, before, after in zip(
         colors[w:], colors[w - 1:], colors, [None] + colors, colors[1:]))
+    if new > MAX_NEW * len(colors) and len(colors) > 10_000:  # small images take no time
+        return False
     return len(colors) + 8 * len(planes) * new <= MAX_WORK
 
 
@@ -321,7 +339,7 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
 def encode_colors(colors: list[int], w: int, h: int, channels: int, below: float = float("inf")) -> bytes:
     """Code ``colors``, one int per pixel with channel 0 in its lowest byte.
 
-    Gives up with _TooLong once the result has ``below`` bytes.
+    Gives up with TooLong once the result has ``below`` bytes.
     """
     coder = _Coder(w * h, None)
     coder.below = below
@@ -436,7 +454,7 @@ def _run(coder: _Coder, colors: list[int], w: int, h: int, channels: int) -> Non
     recent = 0
     for y in range(h):
         if not decoding and len(coder.out) >= coder.below:
-            raise _TooLong
+            raise TooLong
         for x in range(w):
             at = y * w + x
             if y > 2 and 11 <= x < w - 6:

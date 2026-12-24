@@ -20,6 +20,7 @@ from .container import extract_codestream
 from .headers import MAHI_SIGNATURE, MIXED_SIGNATURE, ImageMetadata, read_size_header
 from .imageio import read_image_bytes, write_image
 from .libjxl import JPEG_SIGNATURE, libjxl_size, pack_jpeg, unpack_jpeg
+from .mixing import PHOTO
 
 
 def _cmd_encode(args) -> int:
@@ -40,7 +41,8 @@ def _cmd_encode(args) -> int:
             img, effort=args.effort, palette={"auto": None, "on": True, "off": False}[args.palette],
             shapes=False if args.no_shapes else None, jxl=jxl,
             libjxl=False if args.no_libjxl else None, mixing=False if args.no_mixing else None)
-        how = {"mahi": "own encoder", "mixing": "context mixing", "libjxl": "libjxl fallback"}[how]
+        how = {"mahi": "own encoder", "mixing": "context mixing", "photo": "context mixing for photos",
+               "libjxl": "libjxl fallback"}[how]
         if packed is not None and len(packed) <= len(data):
             data, how = packed, "repacked JPEG"
     with open(output, "wb") as f:
@@ -90,7 +92,8 @@ def _cmd_info(args) -> int:
         return 0
     if data[:2] == MIXED_SIGNATURE:
         img = decode(data)
-        print(f"mahi coded by context mixing, {len(data)} bytes")
+        kind = "photos" if data[2] >> 4 == PHOTO else "graphics"
+        print(f"mahi coded by context mixing for {kind}, {len(data)} bytes")
         print(f"size: {img.width}x{img.height}, {img.num_channels} channel(s)")
         return 0
     cs = extract_codestream(data)
@@ -135,7 +138,7 @@ def main(argv=None) -> int:
                    help="JPEG input: store the decoded pixels instead of repacking the JPEG")
     e.add_argument("--no-shapes", action="store_true", help="skip shape fitting (faster)")
     e.add_argument("--no-mixing", action="store_true",
-                   help="skip context mixing (larger graphics, but fast to decode)")
+                   help="skip context mixing (larger files, but fast to decode)")
     d = sub.add_parser("decode", help=".mahi or .jxl -> PNG/PGM/PPM (or the original JPEG)")
     d.add_argument("input")
     d.add_argument("output")

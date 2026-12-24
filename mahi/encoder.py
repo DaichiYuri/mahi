@@ -36,7 +36,7 @@ from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, MIXED_SIGNATURE, Bit
                       ImageMetadata, COLORSPACE_GRAY, EC_ALPHA, write_size_header,
                       write_custom_transform_data)
 from .libjxl import libjxl_encode
-from .mixing import few_colors, worth_mixing, write_mixed
+from .mixing import GRAPHICS, PHOTO, few_colors, worth_as_photo, worth_mixing, write_mixed
 from .modular.encode import ALL_PREDICTORS, EncChannel, Unit, copying_trees, learn_trees
 from .modular.forward import best_rct, forward_palette, forward_rct, palette_orders, rct_transform
 from .modular.predict import WEIGHTED, WP_PROPERTY, WeightedHeader
@@ -50,7 +50,8 @@ MAX_PLACES = 60000
 FINALISTS = 3
 GLYPH_CORES = (0.0, 0.35, 0.6)  # contrast that separates touching letters, tried in turn
 REORDER_WITHIN = 1.3  # try other palette orders for plans this close to the best
-MIXING_WINS = 0.85  # context mixing this much below the quick look: skip the full search
+GRAPHICS_WIN = 0.85  # coded as graphics, this much below the quick look: nothing else is tried
+MIXING_WINS = 0.95   # either kind of context mixing: skip the full search
 REFINE_WITHIN = 1.05  # polish the plans that are this close to the best
 WP_TRIED = (2, 4)  # weighted predictor settings (WP_MODES) besides the default; 1 and 3 add 0.03%
 SURE_PALETTE = 64  # with at most this many colours, do not even try without
@@ -69,9 +70,10 @@ def encode(image: JxlImage, **options) -> bytes:
 
 
 def encode_with_info(image: JxlImage, libjxl: bool | None = None, **options) -> tuple[bytes, str]:
-    """Like :func:`encode`, but also says who made the file: "mahi", "mixing" or "libjxl"."""
+    """Like :func:`encode`, but also says who made the file: "mahi", "mixing", "photo"
+    or "libjxl"."""
     data = encode_own(image, **options)
-    who = "mixing" if data[:2] == MIXED_SIGNATURE else "mahi"
+    who = "mahi" if data[:2] != MIXED_SIGNATURE else "photo" if data[2] >> 4 == PHOTO else "mixing"
     if libjxl is None and not options.get("shapes") and options.get("palette") is None:
         other = libjxl_encode(image, options.get("effort", 2), below=len(data))
         if other is not None:
@@ -91,28 +93,36 @@ def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
     ``shapes`` None keeps the shape layer only if it makes the file smaller,
     False never tries it, and True keeps it even if it is bigger.
     ``jxl`` writes a standard JPEG XL file, which cannot hold shapes.
-    ``mixing`` None also tries context mixing (mixing.py) on graphics and keeps the
-    smaller file, True uses nothing else, and False never does. It is slow to decode.
+    ``mixing`` None also tries context mixing (mixing.py for graphics, photo.py) and keeps
+    the smallest file, True uses nothing else, and False never does. It is slow to decode.
     By default it is skipped at effort 1 and when ``palette`` or ``shapes`` is forced.
     """
     if mixing and (jxl or palette is not None or shapes):
         raise ValueError("context mixing cannot be combined with jxl, palette or shapes")
     if mixing:
-        return write_mixed(image)
-    mixed = None
-    if mixing is None and effort > 1 and not jxl and palette is None and not shapes and worth_mixing(image):
-        mixed = write_mixed(image)
-    # At effort 3, search on even if context mixing looks like the winner.
-    stop = len(mixed) / MIXING_WINS if mixed and effort == 2 else 0
-    data = _encode_modular(image, effort, palette, shapes, jxl, stop)
-    return data if data and not (mixed and len(mixed) < len(data)) else mixed
+        return min((write_mixed(image, method=m) for m in (GRAPHICS, PHOTO)), key=len)
+    if mixing is False or effort == 1 or jxl or palette is not None or shapes:
+        return _encode_modular(image, effort, palette, shapes, jxl)
+    best = write_mixed(image) if worth_mixing(image) else None
+
+    def settled(quick: float) -> bool:
+        """Is a full search pointless, when a quick look promises ``quick`` bytes?"""
+        nonlocal best
+        if best and effort == 2 and len(best) < GRAPHICS_WIN * quick:
+            return True
+        if worth_as_photo(image):
+            best = write_mixed(image, len(best) if best else float("inf"), PHOTO) or best
+        return best is not None and effort == 2 and len(best) < MIXING_WINS * quick
+
+    data = _encode_modular(image, effort, palette, shapes, jxl, settled)
+    return min((d for d in (best, data) if d), key=len)
 
 
 def _encode_modular(image: JxlImage, effort: int, palette: bool | None, shapes: bool | None, jxl: bool,
-                    stop: float = 0) -> bytes | None:
+                    settled=None) -> bytes | None:
     """Encode with JPEG XL's tools and the shape layers.
 
-    Returns None if a quick look finds nothing below ``stop`` bytes.
+    Returns None if ``settled`` says so, given the bytes that a quick look promises.
     """
     if effort not in (1, 2, 3):
         raise ValueError("effort must be 1, 2 or 3")
@@ -167,7 +177,7 @@ def _encode_modular(image: JxlImage, effort: int, palette: bool | None, shapes: 
     ranked.sort(key=lambda c: c[0])
     if effort == 1:
         return ranked[0][1](1).write(bw)
-    if ranked[0][0] > 8 * stop > 0:
+    if settled is not None and settled(ranked[0][0] / 8):
         return None
     finalists = ranked[:FINALISTS]
     # The quick look knows nothing of copies, which mostly help the plain palette.

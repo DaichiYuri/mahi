@@ -1,4 +1,5 @@
 """The context-mixing coder for graphics."""
+import math
 import os
 import random
 import sys
@@ -8,8 +9,10 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import mahi  # noqa: E402
 from mahi.__main__ import main  # noqa: E402
+from mahi.encoder import encode_with_info  # noqa: E402
 from mahi.imageio import write_image  # noqa: E402
-from mahi.mixing import decode_colors, encode_colors, worth_mixing, write_mixed  # noqa: E402
+from mahi.mixing import GRAPHICS, PHOTO, decode_colors, encode_colors, worth_mixing, write_mixed  # noqa: E402
+from mahi.photo import decode_planes, encode_planes  # noqa: E402
 
 
 def _picture(w, h, channels, seed=1):
@@ -46,18 +49,20 @@ def _image(w, h, colored, alpha, grey=False, opaque=False):
 @pytest.mark.parametrize("colored,alpha,grey,opaque", [
     (1, 0, False, False), (3, 0, False, False), (3, 0, True, False), (1, 1, False, False),
     (3, 1, False, False), (3, 1, False, True), (3, 1, True, True), (1, 1, False, True)])
-def test_files_roundtrip(colored, alpha, grey, opaque):
+@pytest.mark.parametrize("method", [GRAPHICS, PHOTO])
+def test_files_roundtrip(colored, alpha, grey, opaque, method):
     img = _image(23, 14, colored, alpha, grey, opaque)
-    data = mahi.encode(img, mixing=True, libjxl=False)
-    assert data[:2] == b"\xff\x4e"
+    data = write_mixed(img, method=method)
+    assert data[:2] == b"\xff\x4e" and data[2] >> 4 == method
     back = mahi.decode(data)
     assert back.planes == img.planes and (back.width, back.height) == (23, 14)
     assert (back.num_color_channels, back.has_alpha, back.bits_per_sample) == (colored, bool(alpha), 8)
     assert (back.alpha_plane() is not None) == bool(alpha)
 
 
-def test_damage_is_noticed():
-    data = mahi.encode(_image(23, 14, 3, 0), mixing=True, libjxl=False)
+@pytest.mark.parametrize("method", [GRAPHICS, PHOTO])
+def test_damage_is_noticed(method):
+    data = write_mixed(_image(23, 14, 3, 0), method=method)
     bad = [data[:n] for n in range(2, len(data), 7)] + [data + b"\0", data[:-4] + b"\0" + data[-4:]]
     for i in range(2, len(data), 5):
         if i not in (3, 4):  # another size is also noticed, but slowly
@@ -72,8 +77,9 @@ def test_encoder_keeps_the_smaller_file(monkeypatch):
     img = _image(60, 40, 3, 0)
     old = mahi.encode(img, mixing=False, libjxl=False)
     assert old[:2] == b"\xff\x4d"
-    assert len(mahi.encode(img, libjxl=False)) == min(len(old), len(write_mixed(img)))
-    assert write_mixed(img, below=50) is None
+    assert len(mahi.encode(img, libjxl=False)) == min(
+        len(old), len(mahi.encode(img, mixing=True, libjxl=False)))
+    assert write_mixed(img, below=50) is None and write_mixed(img, 50, PHOTO) is None
     assert mahi.encode(img, jxl=True, libjxl=False)[:2] == b"\xff\x0a"
 
 
@@ -109,8 +115,31 @@ def test_a_clear_win_skips_the_search(monkeypatch):
         efforts.append(effort)
         real(self, channels, nb_meta, transforms, dim, effort, *args, **kw)
     monkeypatch.setattr(encoder.FramePlan, "__init__", init)
-    monkeypatch.setattr(encoder, "MIXING_WINS", 1e9)
+    monkeypatch.setattr(encoder, "GRAPHICS_WIN", 1e9)
     assert mahi.encode(img, libjxl=False)[:2] == b"\xff\x4e" and set(efforts) == {1}
-    monkeypatch.setattr(encoder, "MIXING_WINS", 1e-9)
+    monkeypatch.setattr(encoder, "GRAPHICS_WIN", 0)
+    monkeypatch.setattr(encoder, "MIXING_WINS", 0)
     mahi.encode(img, libjxl=False)
     assert 2 in efforts
+
+
+@pytest.mark.parametrize("w,h", [(1, 1), (1, 9), (9, 1), (2, 5), (40, 3), (30, 25)])
+def test_photo_sizes(w, h):
+    rnd = random.Random(w)
+    smooth = [[[min(255, max(0, 9 * x + 5 * y + 40 * c + rnd.randint(-9, 9))) for x in range(w)] for y in range(h)]
+              for c in range(3)]
+    noise = [[[rnd.choice((0, 255, rnd.randrange(256))) for _ in range(w)] for _ in range(h)] for _ in range(3)]
+    for planes in (smooth, noise):
+        assert decode_planes(encode_planes(planes), w, h, 3) == planes
+
+
+def test_photos_are_coded_as_photos(tmp_path, capsys):
+    rnd = random.Random(1)
+    planes = [[[int(110 + 50 * math.sin(x / 9 + c) + 40 * math.cos(y / 7) + rnd.gauss(0, 3)) for x in range(64)]
+               for y in range(64)] for c in range(3)]
+    img = mahi.JxlImage(64, 64, planes, 8, 3, False)
+    data, how = encode_with_info(img, libjxl=False)
+    assert how == "photo" and mahi.decode(data).planes == planes
+    assert len(data) < len(mahi.encode(img, libjxl=False, mixing=False))
+    (tmp_path / "a.mahi").write_bytes(data)
+    assert main(["info", str(tmp_path / "a.mahi")]) == 0 and "photos" in capsys.readouterr().out
