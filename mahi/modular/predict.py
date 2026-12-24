@@ -127,15 +127,26 @@ def neighbors(row, prev, prev2, x: int, y: int, w: int):
     return W, N, NW, NE, WW, NN, NEE
 
 
+# Parameter sets of the weighted predictor: the default, then those libjxl tries.
+WP_MODES = (
+    (16, 10, 7, 7, 7, 0, 0, (13, 12, 12, 12)),
+    (8, 8, 4, 0, 3, 23, 2, (13, 12, 12, 11)),
+    (10, 9, 7, 0, 0, 16, 9, (13, 12, 13, 12)),
+    (16, 8, 0, 16, 0, 23, 0, (13, 13, 12, 12)),
+    (10, 10, 5, 5, 5, 12, 4, (13, 12, 12, 12)),
+)
+
+
 class WeightedHeader:
     """Parameters of the weighted predictor (weighted::Header)."""
 
     __slots__ = ("p1C", "p2C", "p3Ca", "p3Cb", "p3Cc", "p3Cd", "p3Ce", "w")
 
-    def __init__(self):
-        self.p1C, self.p2C = 16, 10
-        self.p3Ca, self.p3Cb, self.p3Cc, self.p3Cd, self.p3Ce = 7, 7, 7, 0, 0
-        self.w = [0xD, 0xC, 0xC, 0xC]
+    def __init__(self, mode: int = 0):
+        """Default parameters, or one of libjxl's other presets (``WP_MODES``)."""
+        *p, w = WP_MODES[mode]
+        self.p1C, self.p2C, self.p3Ca, self.p3Cb, self.p3Cc, self.p3Cd, self.p3Ce = p
+        self.w = list(w)
 
     @staticmethod
     def read(br) -> "WeightedHeader":
@@ -147,9 +158,15 @@ class WeightedHeader:
         h.w = [br.read(4) for _ in range(4)]
         return h
 
-    @staticmethod
-    def write_default(bw) -> None:
-        bw.write_bool(True)
+    def write(self, bw) -> None:
+        p = [self.p1C, self.p2C, self.p3Ca, self.p3Cb, self.p3Cc, self.p3Cd, self.p3Ce]
+        default = (*p, self.w) == (*WP_MODES[0][:-1], list(WP_MODES[0][-1]))
+        bw.write_bool(default)
+        if not default:
+            for v in p:
+                bw.write(5, v)
+            for v in self.w:
+                bw.write(4, v)
 
 
 class WeightedPredictor:

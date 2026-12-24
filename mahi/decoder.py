@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 from .bitstream import BitReader, JxlError
 from .container import extract_codestream
-from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, ImageMetadata, read_size_header,
+from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, MIXED_SIGNATURE, ImageMetadata, read_size_header,
                       read_custom_transform_data, skip_icc_stream)
 from .frame_header import (FrameHeader, FrameDimensions, read_toc, ENCODING_MODULAR,
                            FRAME_REGULAR, FRAME_SKIP_PROGRESSIVE, FRAME_DC, COLOR_TRANSFORM_NONE,
@@ -79,6 +79,9 @@ def decode(data: bytes, apply_orientation: bool = True) -> JxlImage:
     if data[:2] == b"\xff\x4a":
         from .libjxl import decode_jpeg_pixels
         return decode_jpeg_pixels(data)
+    if data[:2] == MIXED_SIGNATURE:
+        from .mixing import read_mixed
+        return read_mixed(data)
     cs = extract_codestream(data)
     is_mahi = cs[:2] == MAHI_SIGNATURE
     if not is_mahi and cs[:2] != CODESTREAM_SIGNATURE:

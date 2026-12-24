@@ -10,6 +10,10 @@ codestream with one addition, a layer painted before the pixels are coded:
 Whatever the layer gets wrong stays in the normal pixel stream, so decoding is
 always exact.
 
+Most images are now smaller with a second kind of `.mahi` file, coded by **context mixing**:
+every bit is predicted from many statistics that encoder and decoder learn alike. The
+encoder tries both kinds and keeps the smaller file.
+
 It is built on [pyjxl](https://github.com/DaichiYuri/pyjxl), a pure-Python port of
 libjxl's lossless mode. It is a research codec and slow.
 
@@ -22,7 +26,9 @@ mahi info   photo.mahi             # header, shapes and stamps
 mahi encode photo.png photo.jxl    # standard JPEG XL, no shapes or stamps
 ```
 
-Decoding needs only the standard library, except for repacked JPEGs (see below).
+Decoding needs only the standard library, except that photos coded by context mixing need
+NumPy and repacked JPEGs need `imagecodecs` (see below). Context-mixed files take about as
+long to decode as to encode. `--no-mixing` avoids them.
 
 ## How it works
 
@@ -135,40 +141,52 @@ then per placement the stamp, the change of its bottom edge, and the gap after t
 previous one. The pictures are stacked in a sheet, an extra meta channel at index 0
 holding pixel value + 1, with 0 for transparent.
 
+A file coded by context mixing has its own simple format:
+
+| Bytes | Content |
+|---|---|
+| 2 | signature `FF 4E` |
+| 1 | high 4 bits: 1 photo coder, 2 graphics coder; then flags: 1 RGB, 2 has alpha, 4 all pixels grey, 8 alpha 255 everywhere |
+| 1 to 4 each | width-1 and height-1, 7 bits per byte, lowest first |
+| ... | the coded pixels, without channels that the flags imply |
+| 4 | CRC-32 of the decoded planes, big-endian |
+
+It holds 8-bit images only. The coded pixels are defined by `mahi/graphics.py` and
+`mahi/photo.py`, which use integer arithmetic only.
+
 A repacked JPEG is `FF 4A` followed by a JPEG XL container with JPEG reconstruction data.
 
 Rasterising is integer only, so every decoder paints the same pixels.
 
 ## Results
 
-Total bytes, lower is better. `.mahi` is this package's own encoder without the libjxl
-fallback. Every lossless file was decoded and compared. From `bench/codecs.py`.
+Total bytes of 112 test images that were not used to choose settings, lower is better. `.mahi`
+is this package's own encoder without the libjxl fallback. Every file was decoded and compared.
 
-| | 4 photos | 11 real graphics | 15 synthetic |
-|---|--:|--:|--:|
-| JPG quality 95 (**lossy**) | 329,847 | 304,038 | 594,098 |
-| PNG | 1,222,579 | 214,742 | 341,736 |
-| WebP lossless | 939,610 | 68,720 | 253,006 |
-| JPEG XL e7 | 921,106 | 93,042 | 284,243 |
-| JPEG XL e9 | 912,523 | 87,860 | 268,107 |
-| JPEG XL e10 | 907,501 | 71,462 | 246,983 |
-| **.mahi** | **903,468** | **61,010** | **225,817** |
+| Type | Images | PNG | WebP lossless | JPEG XL e10 | `.mahi` | Encode | Decode |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| App screenshots | 14 | 245,206 | 90,348 | 106,270 | **67,267** | 10 s | 3 s |
+| Charts | 14 | 160,342 | 80,644 | 71,737 | **46,490** | 9 s | 3 s |
+| Cutouts | 8 | 572,716 | 361,188 | 309,418 | **280,891** | 49 s | 18 s |
+| Game screenshots | 16 | 1,133,869 | 797,550 | 766,141 | **643,188** | 42 s | 15 s |
+| Large icons | 10 | 399,534 | 211,738 | 183,115 | **125,099** | 43 s | 15 s |
+| Small icons | 16 | 65,727 | 46,032 | 42,803 | **34,569** | 7 s | 2 s |
+| Photos | 12 | 1,289,856 | 957,470 | 901,843 | **820,844** | 29 s | 14 s |
+| Textures | 10 | 620,148 | 339,078 | 351,861 | **302,690** | 19 s | 8 s |
+| Web pages | 12 | 663,705 | 426,640 | 397,040 | **333,283** | 34 s | 12 s |
+| **All** | 112 | 5,151,103 | 3,310,688 | 3,130,228 | **2,654,321** | 25 s | 9 s |
 
-The photos are astronaut, coffee, chelsea and camera from scikit-image. The graphics are
-icons, logos, diagrams and screenshots with text. The synthetic images were used while
-developing the encoder, so they flatter it.
-
-Where it still loses: WebP is smaller on 5 of the 11 real graphics (by 1 to 5%) and on 3
-synthetic ones, most clearly the UI screen (2388 against 3472). JPEG XL e9 is smaller on
-one photo (camera, by 0.5%), and e10 on 5 of all 30 images.
+`.mahi` is smaller than the others on every one of these images: in total 19.8% smaller than
+WebP and 15.2% smaller than JPEG XL. The price is time, shown as the average per image with five
+images running at once. [samples/](samples/README.md) has the details and 16 of the images.
+`bench/corpus.py` measures your own.
 
 ## Limits and next steps
 
-* Encoding is slow: about 5 to 30 seconds for graphics up to 750x500, a minute or so for
-  a 512x512 photo. The other codecs are far faster.
+* It is slow: up to 128 s to encode and 50 s to decode for these images, the largest of which has
+  262,144 pixels. The other codecs are far faster.
+* Context mixing handles 8-bit images only, and skips those that would take many minutes.
 * Stamps and hard-edged shapes need a palette (at most 4096 colours).
-* Images with a few hundred colours, like the UI screen, pay for a large palette. WebP
-  copies whole colours instead.
 * Letters repeat only if they have the same size, font and pixel position.
 
 ## Development
@@ -182,7 +200,8 @@ python bench/codecs.py [your.png ...]     # against PNG, WebP, AVIF, JPEG XL, ..
 
 `mahi/shapes.py` holds the layer format and rasteriser, `mahi/shapefit.py` and
 `mahi/stampfit.py` the search, `mahi/smooth.py` and `mahi/smoothfit.py` the same for smooth
-shapes, `mahi/encoder.py` the choice between candidates and
+shapes, `mahi/graphics.py` and `mahi/photo.py` the two context-mixing coders,
+`mahi/mixing.py` their file format, `mahi/encoder.py` the choice between candidates and
 `mahi/libjxl.py` the fallback. The decoder modules come from pyjxl, whose README maps
 them to the libjxl sources. The tests check that libjxl decodes the standard `.jxl`
 output exactly.

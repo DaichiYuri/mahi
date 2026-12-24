@@ -14,6 +14,7 @@ from .entropy import (ANS_LOG_TAB_SIZE, ANS_SIGNATURE, ANS_TAB_SIZE, AliasTable,
                       _population_count_precision, floor_log2)
 
 _MAX_LOGCOUNT = ANS_LOG_TAB_SIZE - 1
+_MIN_RUN = 4  # shortest run of equal counts the format can express
 _SHIFTS = (0, 2, 4, 6, 8, 10, 12)  # count precisions tried for each histogram
 
 # logcount -> (nbits, code): the inverse of the decoder's 7-bit lookup table.
@@ -66,14 +67,46 @@ def _write_general(bw: BitWriter, freqs, logs, omit: int, shift: int) -> None:
         bw.write(1, 0)
     bw.write(log, shift + 1 - (1 << log))
     _write_var_len_uint8(bw, len(freqs) - 3)
-    for l in logs:
-        bw.write(*_LOGCOUNT_CODE[l])
-    if shift == 0:
-        return
-    for i, (f, l) in enumerate(zip(freqs, logs)):
-        if i != omit and l > 0:
-            bits = _population_count_precision(l, shift)
-            bw.write(bits, (f - (1 << l)) >> (l - bits))
+
+    def extra(l: int) -> int:
+        return _population_count_precision(l, shift) if shift and l > 0 else 0
+
+    spelled = []  # positions with a count of their own
+    i = 0
+    while i < len(freqs):
+        run = _repeats(freqs, i, omit)
+        if run >= _MIN_RUN:
+            r = run - _MIN_RUN
+            code = _LOGCOUNT_CODE[ANS_LOG_TAB_SIZE]
+            price = code[0] + (4 + floor_log2(r) if r else 1)
+            if price < sum(_LOGCOUNT_CODE[l][0] + extra(l) for l in logs[i:i + run]):
+                bw.write(*code)
+                _write_var_len_uint8(bw, r)
+                i += run
+                continue
+        bw.write(*_LOGCOUNT_CODE[logs[i]])
+        if i != omit:
+            spelled.append(i)
+        i += 1
+    for i in spelled:
+        bits = extra(logs[i])
+        if bits:
+            bw.write(bits, (freqs[i] - (1 << logs[i])) >> (logs[i] - bits))
+
+
+def _repeats(freqs, i: int, omit: int) -> int:
+    """How many counts from ``i`` on equal the one before (0 before the first).
+
+    The implied count is not known yet when the decoder expands runs, so no run
+    includes it or starts right after it.
+    """
+    if i - 1 == omit:
+        return 0
+    before = freqs[i - 1] if i else 0
+    end = i
+    while end < len(freqs) and end != omit and freqs[end] == before and end - i < _MIN_RUN + 255:
+        end += 1
+    return end - i
 
 
 class AnsHistogram:

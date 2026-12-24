@@ -74,7 +74,7 @@ def test_fits_an_antialiased_scene(alpha):
     assert len(layer.shapes) == 3
     off = np.abs(np.array(layer.paint(220, 160)) - np.array(planes)).max(0)
     assert (off > 8).mean() < 0.005
-    data = mahi.encode(img, libjxl=False)
+    data = mahi.encode(img, libjxl=False, mixing=False)
     assert mahi.decode(data).planes == img.planes
 
 
@@ -85,7 +85,7 @@ def test_layer_in_a_file_is_used_and_survives_damage(monkeypatch):
     img.planes = [np.clip(np.array(p) + rnd.integers(-2, 3, (160, 220)), 0, 255).tolist() for p in img.planes]
     clean = smoothfit.find_smooth([np.array(p, dtype=np.int64) for p in _scene(0).planes], 8, False)
     monkeypatch.setattr(smoothfit, "find_smooth", lambda *a: clean)
-    data = mahi.encode(img, libjxl=False)
+    data = mahi.encode(img, libjxl=False, mixing=False)
     out = mahi.decode(data)
     assert out.planes == img.planes and out.smooth_layer.shapes == clean.shapes
     rnd = random.Random(3)

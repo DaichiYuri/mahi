@@ -13,10 +13,11 @@ This document explains the compression algorithm from the pixels to the last bit
 8. [Entropy coding](#8-entropy-coding)
 9. [How the encoder decides](#9-how-the-encoder-decides)
 10. [The file](#10-the-file)
-11. [Decoding](#11-decoding)
-12. [JPEG input and libjxl](#12-jpeg-input-and-libjxl)
-13. [Where it is weak](#13-where-it-is-weak)
-14. [Code map](#14-code-map)
+11. [Context mixing](#11-context-mixing)
+12. [Decoding](#12-decoding)
+13. [JPEG input and libjxl](#13-jpeg-input-and-libjxl)
+14. [Where it is weak](#14-where-it-is-weak)
+15. [Code map](#15-code-map)
 
 ## 1. The idea
 
@@ -358,7 +359,40 @@ the number of shapes. The shapes are entropy coded with ten contexts: kind, colo
 an earlier one), position relative to the previous shape, and size, radius, slant or
 outline steps.
 
-## 11. Decoding
+**Files coded by context mixing** start with `FF 4E` and share nothing with JPEG XL. The
+next section explains them, and the README lists their fields.
+
+## 11. Context mixing
+
+The steps so far describe the image first (tree, codes, layers) and then code the pixels
+with that description. Context mixing sends no description. Both sides start knowing
+nothing and learn from the pixels already coded. The price is time: the decoder must
+repeat every prediction, so it is as slow as the encoder.
+
+Every value is turned into yes/no questions. For each one:
+
+1. Several **contexts** are looked up, such as "the left pixel is this colour" or "these two
+   neighbours are equal". Each remembers how often the answer was yes.
+2. A small **mixer** turns these into one probability. Its weights depend on the kind of
+   question, and grow for contexts that have been right.
+3. An arithmetic coder stores the answer. A well predicted one costs a few hundredths of a bit.
+4. The statistics and weights are adjusted towards the answer.
+
+**Graphics** (`graphics.py`) are coded as whole colours. Where content repeats or is flat,
+one question covers a whole stretch of the row. Otherwise it asks whether the pixel is one
+of a few likely colours, and codes the channels of a new colour only if it is not.
+
+**Photos** (`photo.py`) are coded one channel at a time. Several predictions, three of them
+by least squares fitted to the nearest pixels, each give a distribution of the next
+value. They are mixed bit by bit as above. Pixels with equal x + 2y do not depend on each
+other, so NumPy handles them together.
+
+**Choosing.** Images with few colours are coded as graphics first. If that is at least 30%
+smaller than a quick look at the older methods, it is kept. Otherwise the photo coder is
+tried as well, and the full search of the older methods only if neither is 5% smaller than
+the quick look. `--effort 3` always tries everything.
+
+## 12. Decoding
 
 ```mermaid
 flowchart LR
@@ -370,13 +404,13 @@ flowchart LR
 ```
 
 Decoding makes no choices. It reads the transforms, decodes the values and undoes the
-transforms in reverse order. The decoder needs only Python's standard library, and it
-also reads ordinary lossless `.jxl` files.
+transforms in reverse order. The decoder needs only Python's standard library (and NumPy for files
+from `photo.py`), and it also reads ordinary lossless `.jxl` files.
 
 Files may be damaged or hostile, so the decoder checks limits such as stamp size, outline
 length and coordinates, and stops with an error.
 
-## 12. JPEG input and libjxl
+## 13. JPEG input and libjxl
 
 **libjxl fallback.** If `imagecodecs` is installed, libjxl also encodes the image. If its
 result is smaller, it is decoded, compared with the original and used, with the `.mahi`
@@ -388,22 +422,22 @@ file can be restored byte for byte. Such a file starts with `FF 4A` and holds a 
 container. If storing the decoded pixels looks worthwhile, that is tried as well and the
 smaller result is kept. Reading a repacked JPEG needs `imagecodecs`.
 
-## 13. Where it is weak
+## 14. Where it is weak
 
 * **Speed.** The encoder tries many candidates in Python and takes seconds to minutes. The
   other codecs are far faster.
-* **Photos** gain nothing from layers. There `.mahi` is a JPEG XL encoder with a
-  thorough tree search.
-* **Hundreds of colours in a small image**, such as the UI screen. The palette becomes a
-  large part of the file, and WebP does better by copying whole colours.
+* **Photos** gain nothing from layers. They rely on context mixing, which is slow to
+  decode.
+* **Hundreds of colours in a small image** make the palette a large part of a layered file.
+  Context mixing has no palette and is usually chosen there.
 * **Crowded or overlapping soft shapes** are sometimes missed by the smooth fitter, as the
   red areas in its picture show.
 * **Letters** share a stamp only with the same font, size and position within the pixel
   grid.
-* **The format has no version number.** A later change to the layers would need a new mark
+* **The layered format has no version number.** A later change to the layers would need a new mark
   to keep old files readable.
 
-## 14. Code map
+## 15. Code map
 
 | File | Role |
 |---|---|
@@ -414,6 +448,8 @@ smaller result is kept. Reading a repacked JPEG needs `imagecodecs`.
 | [`mahi/smooth.py`](mahi/smooth.py), [`mahi/smoothfit.py`](mahi/smoothfit.py) | smooth layer, and finding it |
 | [`mahi/modular/forward.py`](mahi/modular/forward.py), [`transforms.py`](mahi/modular/transforms.py) | palette and RCT, and undoing every transform |
 | [`mahi/modular/encode.py`](mahi/modular/encode.py), [`tree.py`](mahi/modular/tree.py), [`predict.py`](mahi/modular/predict.py) | MA tree learning, storage and predictors |
+| [`mahi/mixing.py`](mahi/mixing.py) | context mixing: file format, when to try it |
+| [`mahi/graphics.py`](mahi/graphics.py), [`mahi/photo.py`](mahi/photo.py) | context mixing for graphics and for photos |
 | [`mahi/lz77.py`](mahi/lz77.py) | choosing copies |
 | [`mahi/entropy_encode.py`](mahi/entropy_encode.py), [`ans_encode.py`](mahi/ans_encode.py), [`entropy.py`](mahi/entropy.py) | entropy coding and decoding |
 | [`mahi/libjxl.py`](mahi/libjxl.py) | libjxl fallback and repacked JPEGs |

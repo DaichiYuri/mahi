@@ -11,12 +11,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import mahi  # noqa: E402
 from mahi.__main__ import main  # noqa: E402
+from mahi import encoder  # noqa: E402
+from mahi.ans_encode import AnsHistogram  # noqa: E402
+from mahi.bitstream import BitReader, BitWriter  # noqa: E402
 from mahi.encoder import encode_with_info  # noqa: E402
-from mahi.modular.encode import Features  # noqa: E402
-from mahi.modular.forward import _RCT_TYPES, forward_rct  # noqa: E402
+from mahi.entropy import read_ans_histogram  # noqa: E402
+from mahi.modular.encode import ALL_PREDICTORS, Features  # noqa: E402
+from mahi.modular.forward import _RCT_TYPES, forward_palette, forward_rct, palette_orders  # noqa: E402
 from mahi.modular.image import Channel, ModularImage  # noqa: E402
-from mahi.modular.predict import (WEIGHTED, AVERAGE4, GRADIENT, LEFT, SELECT, TOP, ZERO,  # noqa: E402
-                                  WeightedHeader, WeightedPredictor, neighbors, predict_one)
+from mahi.modular.predict import (NUM_PREDICTORS, WP_MODES, WeightedHeader, WeightedPredictor,  # noqa: E402
+                                  neighbors, predict_one)
 from mahi.modular.transforms import inverse_rct  # noqa: E402
 
 
@@ -29,13 +33,14 @@ def _to_image(a):
 
 @pytest.mark.parametrize("w,h", [(1, 1), (1, 7), (2, 5), (9, 1), (23, 17)])
 @pytest.mark.parametrize("top", [3, 60000])
-def test_features_match_the_decoder(w, h, top):
+@pytest.mark.parametrize("mode", range(len(WP_MODES)))
+def test_features_match_the_decoder(w, h, top, mode):
     a = np.random.default_rng(w * h).integers(-top // 3, top, (h, w))
     f = Features(a)
     rows = a.tolist()
-    wp = WeightedPredictor(WeightedHeader(), w)
-    planes = {p: f.prediction(p).tolist() for p in (ZERO, LEFT, TOP, SELECT, GRADIENT, AVERAGE4, WEIGHTED)}
-    props = {p: f.prop(p).tolist() for p in range(2, 16)}
+    wp = WeightedPredictor(WeightedHeader(mode), w)
+    planes = {p: f.prediction(p, mode).tolist() for p in ALL_PREDICTORS}
+    props = {p: f.prop(p, mode).tolist() for p in range(2, 16)}
     for y in range(h):
         prev9 = 0
         for x in range(w):
@@ -79,7 +84,7 @@ def _text():
 @pytest.mark.parametrize("make", [_tiles, _text])
 def test_stamps_are_found_and_lossless(make):
     img = _to_image(make())
-    plain, data = mahi.encode(img, shapes=False, libjxl=False), mahi.encode(img, libjxl=False)
+    plain, data = mahi.encode(img, shapes=False, libjxl=False, mixing=False), mahi.encode(img, libjxl=False, mixing=False)
     out = mahi.decode(data)
     assert out.planes == img.planes
     assert out.shape_layer.stamps and len(data) < 0.9 * len(plain)  # plain has LZ77 copies
@@ -146,3 +151,57 @@ def test_jpeg_without_libjxl_becomes_pixels(tmp_path, monkeypatch):
     assert main(["encode", str(src)]) == 0
     img = mahi.decode((tmp_path / "a.mahi").read_bytes())
     assert np.array_equal(np.array(img.planes).transpose(1, 2, 0), np.asarray(Image.open(src)))
+
+
+def test_all_predictors_are_offered():
+    assert sorted(ALL_PREDICTORS) == list(range(NUM_PREDICTORS))
+
+
+def test_histograms_with_runs_read_back():
+    rng = np.random.default_rng(3)
+    for trial in range(400):
+        n = int(rng.integers(1, 257))
+        counts = rng.integers(0, 200, n) * (rng.random(n) < rng.choice([0.02, 0.2, 0.9]))
+        if trial % 3 == 0:  # runs of equal counts, not only of zeros
+            a, b = sorted(rng.integers(0, n + 1, 2))
+            counts[a:b] = rng.integers(0, 50)
+        counts[-1] += 1
+        h = AnsHistogram(counts.tolist())
+        bw = BitWriter()
+        bw.append(h.header)
+        back = read_ans_histogram(BitReader(bw.getvalue() + bytes(8)))
+        assert back + [0] * (len(h.freqs) - len(back)) == h.freqs, trial
+
+
+def test_unused_symbols_are_cheap():
+    counts = [1000] + [0] * 200 + [50, 30, 10]
+    assert AnsHistogram(counts).header_bits < 100  # 5 bits each would be 1000
+
+
+def test_palette_orders_are_permutations():
+    planes = list(np.random.default_rng(1).integers(0, 4, (3, 20, 30)))
+    _, colors, index = forward_palette(planes, 4096)
+    orders = list(palette_orders(colors.a, index))
+    assert len(orders) == 3
+    for name, o in orders:
+        assert sorted(o.tolist()) == list(range(colors.w)), name
+    one = np.zeros((4, 4), dtype=np.int64)
+    for name, o in palette_orders(np.array([[7]]), one):
+        assert o.tolist() == [0], name
+
+
+@pytest.mark.parametrize("jxl", [False, True])
+def test_every_predictor_setting_decodes(monkeypatch, jxl):
+    """Write plans with other weighted predictor parameters, not only the best one."""
+    ic = pytest.importorskip("imagecodecs")
+    y, x = np.mgrid[:40, :50]
+    noise = np.random.default_rng(5).normal(0, 6, (40, 50, 3))
+    a = np.clip(np.stack((x * 4, y * 5, x + y), -1) + noise, 0, 255).astype(np.uint8)
+    write = encoder.FramePlan.write
+    for mode in range(1, len(WP_MODES)):
+        monkeypatch.setattr(encoder.FramePlan, "write", lambda plan, head: write(
+            plan.variant(wp=mode, predictors=ALL_PREDICTORS), head))
+        data = mahi.encode(_to_image(a), jxl=jxl, libjxl=False, palette=False, effort=1)
+        assert mahi.decode(data).planes == _to_image(a).planes
+        if jxl:
+            assert np.array_equal(ic.jpegxl_decode(data), a)

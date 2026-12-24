@@ -32,13 +32,14 @@ from .decoder import JxlImage
 from .entropy_encode import EntropyEncoder
 from .fields import Val, BitsOffset, write_u32
 from .frame_header import FrameHeader, FrameDimensions, write_toc
-from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, BitDepth, ColorEncoding, ExtraChannelInfo,
+from .headers import (CODESTREAM_SIGNATURE, MAHI_SIGNATURE, MIXED_SIGNATURE, BitDepth, ColorEncoding, ExtraChannelInfo,
                       ImageMetadata, COLORSPACE_GRAY, EC_ALPHA, write_size_header,
                       write_custom_transform_data)
 from .libjxl import libjxl_encode
-from .modular.encode import EncChannel, Unit, copying_trees, learn_trees
-from .modular.forward import best_rct, forward_palette, forward_rct, rct_transform
-from .modular.predict import WeightedHeader
+from .mixing import GRAPHICS, PHOTO, few_colors, worth_as_photo, worth_mixing, write_mixed
+from .modular.encode import ALL_PREDICTORS, EncChannel, Unit, copying_trees, learn_trees
+from .modular.forward import best_rct, forward_palette, forward_rct, palette_orders, rct_transform
+from .modular.predict import WEIGHTED, WP_PROPERTY, WeightedHeader
 from .modular.transforms import SHAPES, Transform
 from .modular.tree import tree_tokens, NUM_TREE_CONTEXTS
 from .shapes import ShapeLayer
@@ -48,7 +49,11 @@ MAX_PALETTE = 4096
 MAX_PLACES = 60000
 FINALISTS = 3
 GLYPH_CORES = (0.0, 0.35, 0.6)  # contrast that separates touching letters, tried in turn
+REORDER_WITHIN = 1.3  # try other palette orders for plans this close to the best
+GRAPHICS_WIN = 0.7   # coded as graphics, this much below a quick look at the rest: nothing else is tried
+MIXING_WINS = 0.95   # either kind of context mixing: skip the full search
 REFINE_WITHIN = 1.05  # polish the plans that are this close to the best
+WP_TRIED = (2, 4)  # weighted predictor settings (WP_MODES) besides the default; 1 and 3 add 0.03%
 SURE_PALETTE = 64  # with at most this many colours, do not even try without
 DIRECT_GAIN = 0.8  # full effort helps colour channels this much more than palette indices
 HOPELESS = 1.25    # skip shapes if palette coding is this much bigger than direct coding
@@ -65,18 +70,20 @@ def encode(image: JxlImage, **options) -> bytes:
 
 
 def encode_with_info(image: JxlImage, libjxl: bool | None = None, **options) -> tuple[bytes, str]:
-    """Like :func:`encode`, but also says who made the file: "mahi" or "libjxl"."""
+    """Like :func:`encode`, but also says who made the file: "mahi", "mixing", "photo"
+    or "libjxl"."""
     data = encode_own(image, **options)
+    who = "mahi" if data[:2] != MIXED_SIGNATURE else "photo" if data[2] >> 4 == PHOTO else "mixing"
     if libjxl is None and not options.get("shapes") and options.get("palette") is None:
         other = libjxl_encode(image, options.get("effort", 2), below=len(data))
         if other is not None:
             signature = CODESTREAM_SIGNATURE if options.get("jxl") else MAHI_SIGNATURE
             return signature + other[2:], "libjxl"
-    return data, "mahi"
+    return data, who
 
 
 def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
-               shapes: bool | None = None, jxl: bool = False) -> bytes:
+               shapes: bool | None = None, jxl: bool = False, mixing: bool | None = None) -> bytes:
     """Encode with this package's own encoder only.
 
     ``effort`` 1 learns a small tree for one predictor, 2 a deep tree with the
@@ -86,6 +93,36 @@ def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
     ``shapes`` None keeps the shape layer only if it makes the file smaller,
     False never tries it, and True keeps it even if it is bigger.
     ``jxl`` writes a standard JPEG XL file, which cannot hold shapes.
+    ``mixing`` None also tries context mixing (graphics.py and photo.py) and keeps
+    the smallest file, True uses nothing else, and False never does. It is slow to decode.
+    By default it is skipped at effort 1 and when ``palette`` or ``shapes`` is forced.
+    """
+    if mixing and (jxl or palette is not None or shapes):
+        raise ValueError("context mixing cannot be combined with jxl, palette or shapes")
+    if mixing:
+        return min((write_mixed(image, method=m) for m in (GRAPHICS, PHOTO)), key=len)
+    if mixing is False or effort == 1 or jxl or palette is not None or shapes:
+        return _encode_modular(image, effort, palette, shapes, jxl)
+    best = write_mixed(image) if worth_mixing(image) else None
+
+    def settled(quick: float) -> bool:
+        """Is a full search pointless, when a quick look promises ``quick`` bytes?"""
+        nonlocal best
+        if best and effort == 2 and len(best) < GRAPHICS_WIN * quick:
+            return True
+        if worth_as_photo(image):
+            best = write_mixed(image, len(best) if best else float("inf"), PHOTO) or best
+        return best is not None and effort == 2 and len(best) < MIXING_WINS * quick
+
+    data = _encode_modular(image, effort, palette, shapes, jxl, settled)
+    return min((d for d in (best, data) if d), key=len)
+
+
+def _encode_modular(image: JxlImage, effort: int, palette: bool | None, shapes: bool | None, jxl: bool,
+                    settled=None) -> bytes | None:
+    """Encode with JPEG XL's tools and the shape layers.
+
+    Returns None if ``settled`` says so, given the bytes that a quick look promises.
     """
     if effort not in (1, 2, 3):
         raise ValueError("effort must be 1, 2 or 3")
@@ -140,18 +177,30 @@ def encode_own(image: JxlImage, effort: int = 2, palette: bool | None = None,
     ranked.sort(key=lambda c: c[0])
     if effort == 1:
         return ranked[0][1](1).write(bw)
+    if settled is not None and settled(ranked[0][0] / 8):
+        return None
     finalists = ranked[:FINALISTS]
     # The quick look knows nothing of copies, which mostly help the plain palette.
     finalists += [c for c in ranked[FINALISTS:] if c[2]]
-    plans = sorted((c[1](effort) for c in finalists), key=lambda p: p.bits)
-    plans = [p.refine() for p in plans if p.bits < REFINE_WITHIN * plans[0].bits]
-    return min(plans, key=lambda p: p.bits).write(bw)
+    plans = [c[1](effort) for c in finalists]
+    limit = REORDER_WITHIN * min(p.bits for p in plans)
+    plans = [min([p] + [c[1](effort, order) for order in c[3]], key=lambda q: q.bits) if p.bits < limit else p
+             for p, c in zip(plans, finalists)]
+    limit = REFINE_WITHIN * min(p.bits for p in plans)
+    plans = [p.refine() for p in plans if p.bits < limit]
+    if effort == 3 or few_colors(image):  # rarely helps photos
+        plans += [p.variant(predictors=ALL_PREDICTORS).refine() for p in plans]
+    best = min(plans, key=lambda p: p.bits)
+    if best.uses_wp():
+        best = min([best] + [best.variant(wp=m).refine() for m in WP_TRIED], key=lambda p: p.bits)
+    return best.write(bw)
 
 
 def _candidates(planes, before, nc: int, dim: FrameDimensions, palette, shapes, jxl, below=None):
     """Ways to code ``planes``, which the transforms ``before`` produced.
 
-    Each is (expected bits, function from effort to FramePlan, always finish it). With ``below``,
+    Each is (expected bits, function from effort and palette order to FramePlan, always
+    finish it, palette orders to try). With ``below``,
     layers are only searched for if something simpler is expected to be smaller.
     """
     h, w = planes[0].shape
@@ -160,13 +209,17 @@ def _candidates(planes, before, nc: int, dim: FrameDimensions, palette, shapes, 
     pal = None
 
     def add(channels, nb_meta, transforms, gain=1.0, always=False):
-        def plan(e):
-            return FramePlan(channels, nb_meta, transforms, dim, e)
-        out.append((plan(1).bits * gain, plan, always))
+        def plan(e, order=None):
+            if order is None:
+                return FramePlan(channels, nb_meta, transforms, dim, e)
+            colors, index, _ = _reordered(order, channels[0].a, channels[1].a)
+            return FramePlan([colors, EncChannel(index)], nb_meta, transforms, dim, e)
+        out.append((plan(1).bits * gain, plan, always, orders if nb_meta else []))
 
     if palette is not False:
         limit = 1 << 16 if palette else min(MAX_PALETTE, max(16, (w * h) // 8))
         pal = forward_palette(planes, limit)
+    orders = _distinct([o for _, o in palette_orders(pal[1].a, pal[2])]) if pal is not None else []
     if pal is not None:
         add([pal[1], EncChannel(pal[2])], 1, before + [pal[0]], always=not before)
     if pal is None or (palette is None and nch > 1 and pal[1].w > SURE_PALETTE):
@@ -186,21 +239,38 @@ def _candidates(planes, before, nc: int, dim: FrameDimensions, palette, shapes, 
     if can_shape and not shapes and pal is not None and out[0][0] > HOPELESS * best:
         can_shape = False  # shapes work on palette indices, which are far behind here
     if can_shape and shapes is not False:
-        found = _shape_candidates(pal, before, planes, dim, force=bool(shapes))
+        found = _shape_candidates(pal, orders, before, planes, dim, force=bool(shapes))
         out = found if shapes else out + found
     return out
 
 
-def _shape_candidates(pal, before, planes, dim: FrameDimensions, force: bool):
+def _distinct(orders):
+    """Without repeats and without the order the palette already has."""
+    seen = {np.arange(len(o)).tobytes() for o in orders[:1]}
+    return [o for o in orders if o.tobytes() not in seen and not seen.add(o.tobytes())]
+
+
+def _reordered(order, colors, index):
+    """(palette channel, index plane, new number of each old one)"""
+    rank = np.empty(len(order), dtype=np.int64)
+    rank[order] = np.arange(len(order))
+    return EncChannel(colors[:, order], -1, -1), rank[index], rank
+
+
+def _shape_candidates(pal, orders, before, planes, dim: FrameDimensions, force: bool):
     """Candidates with a layer of stamps and hard shapes. With ``force``, at least one."""
     from .shapefit import CostModel, find_shapes
     from .stampfit import build_stamps, find_glyphs, find_tiles
     meta, index, transforms = ([pal[1]], pal[2], before + [pal[0]]) if pal else ([], planes[0], before)
 
-    def plan(layer, e):
-        residual = index - np.array(layer.paint(dim.xsize, dim.ysize), dtype=np.int64)
+    def plan(layer, e, order=None):
+        head, target = meta, index
+        if order is not None:
+            colors, target, rank = _reordered(order, pal[1].a, index)
+            head, layer = [colors], layer.renumbered(rank.tolist())
+        residual = target - np.array(layer.paint(dim.xsize, dim.ysize), dtype=np.int64)
         sheet = [EncChannel(layer.stamps.sheet, -1, -1)] if layer.stamps else []
-        return FramePlan(sheet + meta + [EncChannel(residual)], len(sheet + meta),
+        return FramePlan(sheet + head + [EncChannel(residual)], len(sheet + head),
                          transforms + [Transform(SHAPES, layer=layer)], dim, e)
 
     plain = FramePlan(meta + [EncChannel(index)], len(meta), transforms, dim, 1)
@@ -233,39 +303,42 @@ def _shape_candidates(pal, before, planes, dim: FrameDimensions, force: bool):
         ranked.append((plan(layer, 1).bits, layer))
     if force and len(ranked) == 1:
         ranked.append((0, ShapeLayer(0, [], 1, 1)))
-    return [(bits, partial(plan, layer), False) for bits, layer in ranked[1:]]
+    return [(bits, partial(plan, layer), False, orders) for bits, layer in ranked[1:]]
 
 
 class FramePlan:
     """Transformed channels plus their learned tree and codes.
 
     ``bits`` is the size of the frame's sections, known without writing them,
-    so many alternatives can be compared cheaply.
+    so many alternatives can be compared cheaply. ``wp`` is the parameter set of the
+    weighted predictor, ``learning`` replaces entries of ``EFFORT_SETTINGS``.
     """
 
     def __init__(self, channels: list[EncChannel], nb_meta: int, transforms, dim: FrameDimensions,
-                 effort: int):
+                 effort: int, wp: int = 0, **learning):
+        self.source = channels, nb_meta, transforms, dim, effort
+        self.wp, self.learning = wp, learning
         self.dim = dim
         self.transforms = transforms
         gd = dim.group_dim
         first_big = next((c for c in range(nb_meta, len(channels))
                           if channels[c].w > gd or channels[c].h > gd), len(channels))
-        units = [Unit(channels, c, dim.global_stream_id(), (False, c))
+        units = [Unit(channels, c, dim.global_stream_id(), (False, c), wp)
                  for c in range(first_big) if channels[c].a.size]
         groups = []  # per group: list of units (empty if nothing to code)
         for g in range(dim.num_groups):
             gx, gy = (g % dim.xsize_groups) * gd, (g // dim.xsize_groups) * gd
             chans = [EncChannel(c.a[gy:gy + gd, gx:gx + gd], c.hshift, c.vshift) for c in channels[first_big:]]
             sid = dim.pass_group_stream_id(g, 0)
-            groups.append([Unit(chans, c, sid, (True, c)) for c in range(len(chans))])
+            groups.append([Unit(chans, c, sid, (True, c), wp) for c in range(len(chans))])
 
         head = BitWriter()
-        _write_group_header(head, transforms)
+        _write_group_header(head, transforms, wp)
         self.bits = float("inf")
         self.header_bits = head.bits_written
         self.streams_of = [units] + groups
         everything = units + [u for us in groups for u in us]
-        for tree in learn_trees(everything, effort):
+        for tree in learn_trees(everything, effort, **learning):
             before = self.bits
             self._use_tree(tree)
             if before < float("inf") and self.bits > 1.03 * before:
@@ -277,6 +350,14 @@ class FramePlan:
             self._use_tree(self.tree, copies=True)
             if nb_meta:  # palette indices: also try copying with hardly any prediction
                 self.coder = self._use_tree(copying_trees(everything, self.tree)[0], copies=True)
+
+    def variant(self, **changes) -> "FramePlan":
+        """The same channels planned with other settings."""
+        return FramePlan(*self.source, **{"wp": self.wp, **self.learning, **changes})
+
+    def uses_wp(self) -> bool:
+        """Do the weighted predictor's parameters matter?"""
+        return any(n.predictor == WEIGHTED if n.prop < 0 else n.prop == WP_PROPERTY for n in self.tree.flat)
 
     def refine(self) -> "FramePlan":
         """Learn contexts for the pixels that are not copied, then choose copies again."""
@@ -331,13 +412,13 @@ class FramePlan:
         self.tree_enc.write_header(lf)
         self.tree_enc.write_symbols(lf, *self.tree_syms)
         self.data_enc.write_header(lf)
-        _write_group_header(lf, self.transforms)
+        _write_group_header(lf, self.transforms, self.wp)
         self.data_enc.write_stream(lf, 0)
         group_writers = []
         for i in range(1, len(self.data_enc.streams)):
             gw = BitWriter()
             if len(self.data_enc.streams[i][0]):
-                _write_group_header(gw, [])
+                _write_group_header(gw, [], self.wp)
                 self.data_enc.write_stream(gw, i)
             group_writers.append(gw)
         if dim.num_toc_entries() == 1:
@@ -353,10 +434,10 @@ class FramePlan:
         return head.getvalue() + b"".join(sections)
 
 
-def _write_group_header(bw: BitWriter, transforms) -> None:
-    """GroupHeader: use the global tree, default WP params, transforms."""
+def _write_group_header(bw: BitWriter, transforms, wp: int = 0) -> None:
+    """GroupHeader: use the global tree, weighted predictor parameters, transforms."""
     bw.write_bool(True)
-    WeightedHeader.write_default(bw)
+    WeightedHeader(wp).write(bw)
     write_u32(bw, len(transforms), Val(0), Val(1), BitsOffset(4, 2), BitsOffset(8, 18))
     for t in transforms:
         t.write(bw)

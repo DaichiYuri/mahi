@@ -20,16 +20,18 @@ import numpy as np
 
 from ..entropy_encode import DEFAULT_CONFIG, tokenize
 from .predict import (WeightedHeader, _DIVLOOKUP, ZERO, LEFT, TOP, SELECT, GRADIENT, WEIGHTED,
-                      AVERAGE4, NUM_NONREF_PROPERTIES)
+                      AVERAGE0, AVERAGE1, AVERAGE2, AVERAGE3, AVERAGE4, TOP_RIGHT, TOP_LEFT, LEFT_LEFT,
+                      NUM_NONREF_PROPERTIES)
 from .tree import Node, bfs_order
 
 # Per effort: candidate predictors, properties, pixels to learn from, tree depth.
 _ALL_PROPS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-_ALL_PREDICTORS = [GRADIENT, WEIGHTED, SELECT, LEFT, TOP, AVERAGE4, ZERO]
+_PREDICTORS = [GRADIENT, WEIGHTED, SELECT, LEFT, TOP, AVERAGE4, ZERO]
+ALL_PREDICTORS = _PREDICTORS + [AVERAGE0, TOP_RIGHT, TOP_LEFT, LEFT_LEFT, AVERAGE1, AVERAGE2, AVERAGE3]
 EFFORT_SETTINGS = {
     1: dict(predictors=[GRADIENT, LEFT, TOP], props=[4, 5, 9, 10, 11, 12], samples=20_000, depth=6, refs=0),
-    2: dict(predictors=_ALL_PREDICTORS, props=_ALL_PROPS, samples=60_000, depth=24, refs=2),
-    3: dict(predictors=_ALL_PREDICTORS, props=_ALL_PROPS, samples=600_000, depth=32, refs=2),
+    2: dict(predictors=_PREDICTORS, props=_ALL_PROPS, samples=60_000, depth=24, refs=2),
+    3: dict(predictors=_PREDICTORS, props=_ALL_PROPS, samples=600_000, depth=32, refs=2),
 }
 SPLIT_COST_BITS = 24.0   # a tree node and its context-map entry
 PRUNE_BITS = (24.0, 45.0, 80.0, 130.0)  # bits a split must save, tried in turn
@@ -68,13 +70,16 @@ class Unit:
     """One channel inside one modular stream: what the decoder sees.
 
     ``kind`` is (is_group_stream, channel index); units of one kind share a
-    subtree.
+    subtree. ``wp`` is the weighted predictor's parameter set (``WP_MODES``).
     """
 
-    __slots__ = ("channels", "ci", "stream_id", "kind")
+    __slots__ = ("channels", "ci", "stream_id", "kind", "wp")
 
-    def __init__(self, channels: list[EncChannel], ci: int, stream_id: int, kind: tuple):
-        self.channels, self.ci, self.stream_id, self.kind = channels, ci, stream_id, kind
+    def __init__(self, channels: list[EncChannel], ci: int, stream_id: int, kind: tuple, wp: int = 0):
+        self.channels, self.ci, self.stream_id, self.kind, self.wp = channels, ci, stream_id, kind, wp
+
+    def residual(self, p: int) -> np.ndarray:
+        return self.channels[self.ci].features().residual(p, self.wp)
 
     @property
     def is_meta(self) -> bool:
@@ -107,13 +112,13 @@ def gradient_plane(W, N, NW):
     return np.clip(W + N - NW, np.minimum(W, N), np.maximum(W, N))
 
 
-def weighted_planes(a, W, N, NW, NE, NN):
-    """Prediction and max-error property of the weighted predictor (default header).
+def weighted_planes(a, W, N, NW, NE, NN, mode: int = 0):
+    """Prediction and max-error property of the weighted predictor.
 
     Same arithmetic as predict.WeightedPredictor. There, the error of pixel W
     is added onto the row above; here that is written out as explicit terms.
     """
-    hdr = WeightedHeader()
+    hdr = WeightedHeader(mode)
     div = np.array(_DIVLOOKUP, dtype=np.int64)
     h, w = a.shape
     # Padded storage: one row above, two columns left, one right.
@@ -176,16 +181,16 @@ class Features:
             self._cache[key] = make()
         return self._cache[key]
 
-    def _wp(self):
+    def _wp(self, mode: int):
         W, N, NW, NE, _, NN, _ = self.n
-        return self._get("wp", lambda: weighted_planes(self.a, W, N, NW, NE, NN))
+        return self._get(("wp", mode), lambda: weighted_planes(self.a, W, N, NW, NE, NN, mode))
 
-    def prediction(self, p: int) -> np.ndarray:
+    def prediction(self, p: int, wp: int = 0) -> np.ndarray:
         W, N, NW, NE, WW, NN, NEE = self.n
         if p == GRADIENT:
             return self._get("grad", lambda: gradient_plane(W, N, NW))
         if p == WEIGHTED:
-            return self._wp()[0]
+            return self._wp(wp)[0]
         if p == ZERO:
             return np.zeros_like(W)
         if p == LEFT:
@@ -197,16 +202,22 @@ class Features:
         if p == AVERAGE4:
             s = 6 * N - 2 * NN + 7 * W + WW + NEE + 3 * NE + 8
             return np.where(s >= 0, s >> 4, -(-s >> 4))
+        if p in (TOP_RIGHT, TOP_LEFT, LEFT_LEFT):
+            return {TOP_RIGHT: NE, TOP_LEFT: NW, LEFT_LEFT: WW}[p]
+        pair = {AVERAGE0: (W, N), AVERAGE1: (W, NW), AVERAGE2: (NW, N), AVERAGE3: (N, NE)}.get(p)
+        if pair:
+            s = pair[0] + pair[1]
+            return np.where(s >= 0, s >> 1, -(-s >> 1))
         raise ValueError(p)
 
-    def residual(self, p: int) -> np.ndarray:
+    def residual(self, p: int, wp: int = 0) -> np.ndarray:
         """Packed (non-negative) residual under predictor ``p``."""
         def make():
-            r = (self.a - self.prediction(p)).ravel()
+            r = (self.a - self.prediction(p, wp)).ravel()
             return np.where(r >= 0, 2 * r, -2 * r - 1)
-        return self._get(("res", p), make)
+        return self._get(("res", p, wp if p == WEIGHTED else 0), make)
 
-    def prop(self, p: int) -> np.ndarray:
+    def prop(self, p: int, wp: int = 0) -> np.ndarray:
         W, N, NW, NE, WW, NN, _ = self.n
         if p == 2:
             return np.broadcast_to(np.arange(self.a.shape[0])[:, None], self.a.shape)
@@ -218,7 +229,7 @@ class Features:
             prev[:, 1:] = g[:, :-1]
             return W - prev
         if p == 15:
-            return self._wp()[1]
+            return self._wp(wp)[1]
         return {4: lambda: np.abs(N), 5: lambda: np.abs(W), 6: lambda: N, 7: lambda: W,
                 9: lambda: W + N - NW, 10: lambda: W - NW, 11: lambda: NW - N, 12: lambda: N - NE,
                 13: lambda: N - NN, 14: lambda: W - WW}[p]()
@@ -241,7 +252,7 @@ def unit_prop(unit: Unit, p: int) -> np.ndarray:
     """Property ``p`` (>= 2) of every pixel of ``unit``, flattened."""
     ch = unit.channels[unit.ci]
     if p < NUM_NONREF_PROPERTIES:
-        return ch.features().prop(p).ravel()
+        return ch.features().prop(p, unit.wp).ravel()
     which, part = divmod(p - NUM_NONREF_PROPERTIES, 4)
     refs = [c for c in unit.channels[:unit.ci][::-1] if c.same_shape(ch)]
     if which >= len(refs):
@@ -378,7 +389,7 @@ def learn_subtree(units: list[Unit], settings: dict, literal: np.ndarray | None 
     predictors = settings["predictors"]
     if not any(u.channels[u.ci].a.size for u in units):
         return ("leaf", GRADIENT, 0.0)
-    tokens = [np.concatenate([tokenize(u.channels[u.ci].features().residual(p), DEFAULT_CONFIG)[0]
+    tokens = [np.concatenate([tokenize(u.residual(p), DEFAULT_CONFIG)[0]
                               for u in units]) for p in predictors]
     if literal is not None:
         literal = np.flatnonzero(literal)
@@ -404,12 +415,15 @@ def learn_subtree(units: list[Unit], settings: dict, literal: np.ndarray | None 
     return learner.grow(np.arange(len(pick)))
 
 
-def learn_trees(units: list[Unit], effort: int) -> list["LearnedTree"]:
-    """The learned tree at each pruning strength (duplicates left out)."""
+def learn_trees(units: list[Unit], effort: int, **changes) -> list["LearnedTree"]:
+    """The learned tree at each pruning strength (duplicates left out).
+
+    ``changes`` replace entries of ``EFFORT_SETTINGS``.
+    """
     by_kind: dict[tuple, list[Unit]] = {}
     for u in units:
         by_kind.setdefault(u.kind, []).append(u)
-    full = {k: learn_subtree(us, EFFORT_SETTINGS[effort]) for k, us in by_kind.items()}
+    full = {k: learn_subtree(us, dict(EFFORT_SETTINGS[effort], **changes)) for k, us in by_kind.items()}
     trees: list[LearnedTree] = []
     for penalty in PRUNE_BITS if effort > 1 else PRUNE_BITS[1:2]:
         t = LearnedTree({k: prune(sub, penalty)[0] for k, sub in full.items()})
@@ -472,7 +486,7 @@ class LearnedTree:
             n = self.flat[i]
             if n.prop < 0:
                 ctx[idx] = n.ctx
-                val[idx] = ch.features().residual(n.predictor)[idx]
+                val[idx] = unit.residual(n.predictor)[idx]
             elif n.prop < 2:
                 stack.append((n.lchild if static[n.prop] > n.splitval else n.rchild, idx))
             else:
