@@ -2,50 +2,56 @@
 
 ## Results on 112 test images
 
-Measured at commit `5393212`, **before** context mixing (files starting with `FF 4E`) was added. Results for
-the current encoder will follow once that format is final. Settings were chosen on 56 other images. Every
-`.mahi` file was decoded and matched its source exactly. Sizes are in bytes.
+Measured once at commit `cb3e105`, after all settings were final. Settings were chosen on 56 other
+images. Every `.mahi` file was decoded and matched its source exactly. Sizes are in bytes, times are
+averages per image with five images running at once.
 
-| Type | Images | PNG | WebP | JPEG XL e10 | `.mahi` 6ad6810 | `.mahi` 5393212 | Change |
-|---|--:|--:|--:|--:|--:|--:|--:|
-| App screenshots | 14 | 245,206 | 90,348 | 106,270 | 94,303 | 86,213 | -8.6% |
-| Charts | 14 | 160,342 | 80,644 | 71,737 | 76,873 | 68,152 | -11.3% |
-| Cutouts | 8 | 572,716 | 361,188 | 309,418 | 302,784 | 299,714 | -1.0% |
-| Game screenshots | 16 | 1,133,869 | 797,550 | 766,141 | 735,346 | 721,588 | -1.9% |
-| Large icons | 10 | 399,534 | 211,738 | 183,115 | 175,038 | 155,437 | -11.2% |
-| Small icons | 16 | 65,727 | 46,032 | 42,803 | 40,186 | 38,035 | -5.4% |
-| Photos | 12 | 1,289,856 | 957,470 | 901,843 | 888,167 | 883,645 | -0.5% |
-| Textures | 10 | 620,148 | 339,078 | 351,861 | 333,106 | 327,362 | -1.7% |
-| Web pages | 12 | 663,705 | 426,640 | 397,040 | 384,592 | 375,635 | -2.3% |
-| **All** | 112 | 5,151,103 | 3,310,688 | 3,130,228 | 3,030,395 | 2,955,781 | -2.5% |
+| Type | Images | PNG | WebP | JPEG XL e10 | `.mahi` 6ad6810 | `.mahi` 5393212 | `.mahi` cb3e105 | Change from 6ad6810 | Encode | Decode |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| App screenshots | 14 | 245,206 | 90,348 | 106,270 | 94,303 | 86,213 | 67,267 | -28.7% | 10 s | 3 s |
+| Charts | 14 | 160,342 | 80,644 | 71,737 | 76,873 | 68,152 | 46,490 | -39.5% | 9 s | 3 s |
+| Cutouts | 8 | 572,716 | 361,188 | 309,418 | 302,784 | 299,714 | 280,891 | -7.2% | 49 s | 18 s |
+| Game screenshots | 16 | 1,133,869 | 797,550 | 766,141 | 735,346 | 721,588 | 643,188 | -12.5% | 42 s | 15 s |
+| Large icons | 10 | 399,534 | 211,738 | 183,115 | 175,038 | 155,437 | 125,099 | -28.5% | 43 s | 15 s |
+| Small icons | 16 | 65,727 | 46,032 | 42,803 | 40,186 | 38,035 | 34,569 | -14.0% | 7 s | 2 s |
+| Photos | 12 | 1,289,856 | 957,470 | 901,843 | 888,167 | 883,645 | 820,844 | -7.6% | 29 s | 14 s |
+| Textures | 10 | 620,148 | 339,078 | 351,861 | 333,106 | 327,362 | 302,690 | -9.1% | 19 s | 8 s |
+| Web pages | 12 | 663,705 | 426,640 | 397,040 | 384,592 | 375,635 | 333,283 | -13.3% | 34 s | 12 s |
+| **All** | 112 | 5,151,103 | 3,310,688 | 3,130,228 | 3,030,395 | 2,955,781 | 2,654,321 | -12.4% | 25 s | 9 s |
 
-[`results/test_5393212.csv`](results/test_5393212.csv) has every image, with JPEG at quality 95 (which is lossy)
-and encoding times. The times are with several images encoding at once.
+* `6ad6810` is before this round of work, `5393212` before context mixing (files starting with `FF 4E`).
+* `.mahi` is smaller than WebP and than JPEG XL (efforts 7, 9 and 10) on all 112 images.
+* No image is larger than at `6ad6810`. Two are slightly larger than at `5393212`: `cutout_06` (0.1%) and
+  `icon64_03` (3.9%).
+* The slowest image to encode took 128 s, the slowest to decode 50 s. WebP and JPEG XL are far faster.
+
+[`results/test_cb3e105.csv`](results/test_cb3e105.csv) has every image, with JPEG at quality 95 (which is lossy)
+and both times. [`results/test_5393212.csv`](results/test_5393212.csv) has the results of the earlier commits.
 
 ## Sample images
 
 16 of the 112 test images: the first two of each type whose licence allows sharing. There are no cutouts,
 because their licence does not allow commercial use. Large sources were cropped, not scaled.
-`.mahi` is commit `5393212`.
+`.mahi` is commit `cb3e105`.
 
 | Image | Size | PNG | WebP | JPEG XL e10 | `.mahi` |
 |---|---|--:|--:|--:|--:|
-| [`app_00.png`](images/app_00.png) | 400x300 | 16,808 | 4,402 | 4,931 | 4,409 |
-| [`app_01.png`](images/app_01.png) | 238x112 | 9,482 | 3,084 | 3,446 | 3,026 |
-| [`chart_00.png`](images/chart_00.png) | 400x300 | 3,962 | 1,188 | 1,349 | 1,254 |
-| [`chart_01.png`](images/chart_01.png) | 400x300 | 7,403 | 4,630 | 5,945 | 3,628 |
-| [`game_00.png`](images/game_00.png) | 400x300 | 86,465 | 67,146 | 58,810 | 58,221 |
-| [`game_01.png`](images/game_01.png) | 320x210 | 11,495 | 6,426 | 8,595 | 6,157 |
-| [`icon512_00.png`](images/icon512_00.png) | 512x512 | 9,187 | 4,650 | 5,485 | 3,916 |
-| [`icon512_01.png`](images/icon512_01.png) | 512x512 | 31,241 | 15,638 | 14,065 | 10,885 |
-| [`icon64_00.png`](images/icon64_00.png) | 64x64 | 2,694 | 2,136 | 1,703 | 1,505 |
-| [`icon64_01.png`](images/icon64_01.png) | 64x64 | 1,057 | 780 | 732 | 639 |
-| [`photo_01.png`](images/photo_01.png) | 256x256 | 142,322 | 95,640 | 91,658 | 88,418 |
-| [`photo_10.png`](images/photo_10.png) | 256x256 | 109,601 | 76,874 | 70,433 | 69,172 |
-| [`texture_00.png`](images/texture_00.png) | 256x256 | 156,603 | 59,908 | 65,006 | 60,984 |
+| [`app_00.png`](images/app_00.png) | 400x300 | 16,808 | 4,402 | 4,931 | 3,234 |
+| [`app_01.png`](images/app_01.png) | 238x112 | 9,482 | 3,084 | 3,446 | 2,517 |
+| [`chart_00.png`](images/chart_00.png) | 400x300 | 3,962 | 1,188 | 1,349 | 798 |
+| [`chart_01.png`](images/chart_01.png) | 400x300 | 7,403 | 4,630 | 5,945 | 1,930 |
+| [`game_00.png`](images/game_00.png) | 400x300 | 86,465 | 67,146 | 58,810 | 50,335 |
+| [`game_01.png`](images/game_01.png) | 320x210 | 11,495 | 6,426 | 8,595 | 3,831 |
+| [`icon512_00.png`](images/icon512_00.png) | 512x512 | 9,187 | 4,650 | 5,485 | 1,868 |
+| [`icon512_01.png`](images/icon512_01.png) | 512x512 | 31,241 | 15,638 | 14,065 | 7,611 |
+| [`icon64_00.png`](images/icon64_00.png) | 64x64 | 2,694 | 2,136 | 1,703 | 1,467 |
+| [`icon64_01.png`](images/icon64_01.png) | 64x64 | 1,057 | 780 | 732 | 536 |
+| [`photo_01.png`](images/photo_01.png) | 256x256 | 142,322 | 95,640 | 91,658 | 73,998 |
+| [`photo_10.png`](images/photo_10.png) | 256x256 | 109,601 | 76,874 | 70,433 | 52,464 |
+| [`texture_00.png`](images/texture_00.png) | 256x256 | 156,603 | 59,908 | 65,006 | 58,563 |
 | [`texture_01.png`](images/texture_01.png) | 128x128 | 27,452 | 12,912 | 11,928 | 11,297 |
-| [`web_00.png`](images/web_00.png) | 400x300 | 13,838 | 8,476 | 8,957 | 7,091 |
-| [`web_01.png`](images/web_01.png) | 400x300 | 21,382 | 5,144 | 5,643 | 4,191 |
+| [`web_00.png`](images/web_00.png) | 400x300 | 13,838 | 8,476 | 8,957 | 4,873 |
+| [`web_01.png`](images/web_01.png) | 400x300 | 21,382 | 5,144 | 5,643 | 3,429 |
 
 To measure them yourself: `python bench/corpus.py samples/images out.csv`
 

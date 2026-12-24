@@ -428,8 +428,8 @@ smaller result is kept. Reading a repacked JPEG needs `imagecodecs`.
   other codecs are far faster.
 * **Photos** gain nothing from layers. They rely on context mixing, which is slow to
   decode.
-* **Hundreds of colours in a small image**, such as the UI screen. The palette becomes a
-  large part of the file, and WebP does better by copying whole colours.
+* **Hundreds of colours in a small image** make the palette a large part of a layered file.
+  Context mixing has no palette and is usually chosen there.
 * **Crowded or overlapping soft shapes** are sometimes missed by the smooth fitter, as the
   red areas in its picture show.
 * **Letters** share a stamp only with the same font, size and position within the pixel
